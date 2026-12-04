@@ -8,8 +8,6 @@ import {
   Calendar,
   ShieldCheck,
   Heart,
-  Phone,
-  UserCheck,
   Tag,
   Megaphone,
   CreditCard,

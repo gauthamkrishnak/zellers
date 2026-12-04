@@ -11,7 +11,6 @@ import {
   X,
   RotateCcw,
   SlidersHorizontal,
-  Sparkles,
   TrendingDown,
 } from "lucide-react";
 import axios from "axios";

@@ -9,15 +9,12 @@ import {
   Settings,
   Package,
   ShoppingBag,
-  Sparkles,
-  Zap,
-  Tag,
-  Flame,
   CheckCircle2,
   MessageCircle,
-  Gift,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import axios from "axios";
+import { API_BASE_URL } from "../config";
 import { useWishlist } from "../context/WishlistContext";
 import { useAuth } from "../context/AuthContext";
 import { useCart } from "../context/CartContext";
@@ -25,96 +22,56 @@ import { useState, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import SellItemModal from "./SellItemModal";
 
-const initialNotificationsData = [
-  {
-    id: 1,
-    title: "Onam Deals are coming!",
-    category: "Special Offer",
-    desc: "Get ready for the biggest festive sales. Up to 50% off on electronics, clothing, and home appliances. Stay tuned!",
-    time: "Just now",
-    badge: "Up to 50% OFF",
-    theme: "indigo",
-    icon: Sparkles,
-    unread: true,
-  },
-  {
-    id: 2,
-    title: "Midnight Tech & Gaming Drop! ⚡",
-    category: "Flash Deal",
-    desc: "Exclusive 30% price slash on top-rated gaming laptops, PS5 consoles, and wireless peripherals starting this Friday at midnight.",
-    time: "2 hours ago",
-    badge: "30% OFF",
-    theme: "rose",
-    icon: Zap,
-    unread: true,
-  },
-  {
-    id: 3,
-    title: "Mega Mobile & Gadget Fest 📱",
-    category: "Upcoming Sale",
-    desc: "Early bird access unlocks tomorrow! Grab extra ₹3,000 exchange bonus on iPhones, Samsung S-series, and OnePlus smartphones.",
-    time: "5 hours ago",
-    badge: "₹3,000 Bonus",
-    theme: "amber",
-    icon: Flame,
-    unread: true,
-  },
-  {
-    id: 4,
-    title: "Refresh Your Living Space 🛋️",
-    category: "Season Offer",
-    desc: "Flat 40% off on ergonomic office chairs, wooden dining tables, and luxury sofa sets. Free doorstep delivery on orders above ₹10,000!",
-    time: "1 day ago",
-    badge: "Flat 40% OFF",
-    theme: "emerald",
-    icon: Tag,
-    unread: true,
-  },
-  {
-    id: 5,
-    title: "Zero Commission Weekend! 🎁",
-    category: "Seller Reward",
-    desc: "List any item this weekend and keep 100% of your earnings. No marketplace fees across all categories!",
-    time: "2 days ago",
-    badge: "0% Fee",
-    theme: "violet",
-    icon: Gift,
-    unread: false,
-  },
-  {
-    id: 6,
-    title: "Your ₹500 Voucher is Waiting! 🎟️",
-    category: "Personal Offer",
-    desc: "Use code ZELLERS500 on your next purchase over ₹2,500 to get an instant ₹500 flat discount at checkout.",
-    time: "3 days ago",
-    badge: "ZELLERS500",
-    theme: "cyan",
-    icon: Tag,
-    unread: false,
-  },
-];
-
 function Navbar({ searchTerm, setSearchTerm }) {
   const navigate = useNavigate();
   const { wishlistCount } = useWishlist();
   const { cartItems, setIsCartOpen } = useCart();
-  const { logout, isAuthenticated, user } = useAuth();
+  const { logout, isAuthenticated, user, getAuthHeaders } = useAuth();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isSellModalOpen, setIsSellModalOpen] = useState(false);
-  const [notifications, setNotifications] = useState(initialNotificationsData);
+  const [notificationPage, setNotificationPage] = useState({ items: [], unread_count: 0 });
+  const [notificationError, setNotificationError] = useState("");
+  const unreadCount = notificationPage.unread_count;
+  const notifications = notificationPage.items.map((item) => ({
+    ...item,
+    unread: !item.is_read,
+    icon: Bell,
+    desc: item.body,
+    time: item.created_at ? new Date(item.created_at).toLocaleString() : "",
+  }));
 
-  const unreadCount = notifications.filter((n) => n.unread).length;
+  useEffect(() => {
+    if (!isAuthenticated || !isNotificationsOpen) return;
+    const controller = new AbortController();
+    axios.get(`${API_BASE_URL}/notifications`, {
+      headers: getAuthHeaders(),
+      signal: controller.signal,
+    }).then(({ data }) => {
+      setNotificationPage(data);
+      setNotificationError("");
+    }).catch(() => {
+      if (!controller.signal.aborted) setNotificationError("Unable to load notifications.");
+    });
+    return () => controller.abort();
+  }, [getAuthHeaders, isAuthenticated, isNotificationsOpen]);
 
-  const markAllAsRead = () => {
-    setNotifications(notifications.map((n) => ({ ...n, unread: false })));
+  const markRead = async (id) => {
+    try {
+      const endpoint = id === undefined ? "read-all" : `${id}/read`;
+      await axios.put(`${API_BASE_URL}/notifications/${endpoint}`, null, {
+        headers: getAuthHeaders(),
+      });
+      const { data } = await axios.get(`${API_BASE_URL}/notifications`, { headers: getAuthHeaders() });
+      setNotificationPage(data);
+      setNotificationError("");
+    } catch {
+      setNotificationError("Unable to update notifications.");
+    }
   };
 
-  const markAsRead = (id) => {
-    setNotifications(
-      notifications.map((n) => (n.id === id ? { ...n, unread: false } : n))
-    );
-  };
+  const markAllAsRead = () => markRead();
+  const markAsRead = (id) => markRead(id);
 
   const displayName = user?.username || user?.email?.split("@")[0] || "User";
   const displayEmail = user?.email || "";
@@ -329,9 +286,8 @@ function Navbar({ searchTerm, setSearchTerm }) {
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 onKeyDown={handleKeyDown}
-                className={`pl-10 ${
-                  searchTerm ? "pr-10" : "pr-4"
-                } py-2.5 w-full bg-slate-100/70 hover:bg-slate-100/90 border border-slate-200/60 rounded-xl text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400/50 focus:ring-4 focus:ring-indigo-500/10 transition-all duration-200 text-sm shadow-inner`}
+                className={`pl-10 ${searchTerm ? "pr-10" : "pr-4"
+                  } py-2.5 w-full bg-slate-100/70 hover:bg-slate-100/90 border border-slate-200/60 rounded-xl text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-indigo-400/50 focus:ring-4 focus:ring-indigo-500/10 transition-all duration-200 text-sm shadow-inner`}
               />
 
               <AnimatePresence>
@@ -475,6 +431,8 @@ function Navbar({ searchTerm, setSearchTerm }) {
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5 divide-y divide-transparent">
+          {notificationError && <p role="alert">{notificationError}</p>}
+          {!notificationError && notifications.length === 0 && <p>No notifications yet.</p>}
           {notifications.map((notif) => {
             const IconComponent = notif.icon;
             const themeStyles = {

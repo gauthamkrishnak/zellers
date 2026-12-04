@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import enum
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, UniqueConstraint, DateTime, Float, Enum, Index
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, UniqueConstraint, DateTime, Float, Enum, Index, JSON
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -136,6 +136,18 @@ class OrderItem(Base):
     snapshot_seller_name = Column(String, nullable=True)
     snapshot_seller_id = Column(Integer, nullable=True)
     snapshot_purchase_time = Column(String, nullable=True)
+
+
+class PendingPayment(Base):
+    __tablename__ = "pending_payments"
+
+    provider_order_id = Column(String, primary_key=True)
+    provider_payment_id = Column(String, unique=True, nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    kind = Column(String, nullable=False)
+    amount = Column(Integer, nullable=False)
+    items = Column(JSON, nullable=False)
+    completed_id = Column(Integer, nullable=True)
 
 
 class Payment(Base):

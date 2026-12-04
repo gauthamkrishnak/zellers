@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from "react";
+import { createContext, useContext, useState, useEffect, useCallback } from "react";
 import axios from "axios";
 import { API_BASE_URL } from "../config";
 
@@ -50,11 +50,11 @@ export function AuthProvider({ children }) {
   };
 
   // Helper to get auth headers for API calls
-  const getAuthHeaders = () => {
+  const getAuthHeaders = useCallback(() => {
     const activeToken = localStorage.getItem("access_token") || token;
     if (!activeToken) return {};
     return { Authorization: `Bearer ${activeToken}` };
-  };
+  }, [token]);
 
   return (
     <AuthContext.Provider

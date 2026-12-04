@@ -1,8 +1,13 @@
+import os
 from datetime import datetime, timedelta, timezone
 import bcrypt
+from dotenv import load_dotenv
 from jose import jwt
 
-SECRET_KEY = "change-this-to-a-long-random-secret"
+load_dotenv()
+SECRET_KEY = os.getenv("JWT_SECRET", "")
+if len(SECRET_KEY.encode("utf-8")) < 32:
+    raise RuntimeError("JWT_SECRET must contain at least 32 bytes")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 

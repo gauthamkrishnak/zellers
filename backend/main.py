@@ -1,15 +1,18 @@
 import os
+from io import BytesIO
+from pathlib import Path
 import uuid
 import json
 import asyncio
 from datetime import datetime, timezone, timedelta
 import razorpay
+from PIL import Image, UnidentifiedImageError
 from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, status, Body, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text, or_, and_, func, case
 from sqlalchemy.orm import joinedload
 from database import engine, SessionLocal
-from models import Base, Product, User, Wishlist, Cart, Order, OrderItem, Payment, ProductBoost, SellerReview, Conversation, Message, Notification, ConversationStatus, ConversationType, NotificationType
+from models import PendingPayment, Product, User, Wishlist, Cart, Order, OrderItem, Payment, ProductBoost, SellerReview, Conversation, Message, Notification, ConversationStatus, ConversationType, NotificationType
 from schemas import (
     UserRegister, UserLogin, PaymentVerifyRequest, PaymentFailureRequest,
     ProductCreate, ProductUpdate, ProductResponse, PaymentResponse,
@@ -20,7 +23,6 @@ from schemas import (
 from review_helpers import update_seller_rating_on_create, update_seller_rating_on_update, update_seller_rating_on_delete
 from constants import CATEGORIES, CATEGORY_BRAND_MAPPING, BOOST_PRICE, BOOST_DURATION_DAYS, BOOST_PLAN_BASIC
 
-from products import products as seed_products
 from auth import hash_password, verify_password, create_access_token
 from jose import jwt, JWTError
 from auth import SECRET_KEY, ALGORITHM
@@ -29,13 +31,10 @@ from tasks import periodic_expire_task
 from fastapi.staticfiles import StaticFiles
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
-from payment import razorpay_client
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET")
-print("KEY ID:", RAZORPAY_KEY_ID)
-print("SECRET:", "Loaded" if RAZORPAY_KEY_SECRET else "Not Loaded")
 
 app = FastAPI()
 
@@ -60,157 +59,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-os.makedirs("uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR") or Path(__file__).resolve().parent / "uploads")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 # Register routers
 app.include_router(chat_router)
 
-# Create tables if they do not already exist
-Base.metadata.create_all(bind=engine)
 
-with engine.connect() as conn:
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def readiness():
     try:
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'available'"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS is_sold BOOLEAN DEFAULT FALSE"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS user_id INTEGER"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS condition VARCHAR DEFAULT 'Excellent'"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS brand VARCHAR NULL"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS boost_status VARCHAR NULL DEFAULT NULL"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS boost_start_date TIMESTAMP WITH TIME ZONE NULL DEFAULT NULL"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS boost_end_date TIMESTAMP WITH TIME ZONE NULL DEFAULT NULL"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS active_boost_id INTEGER NULL DEFAULT NULL"))
-        conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS highest_price INTEGER NULL"))
-        conn.execute(text("UPDATE products SET highest_price = price WHERE highest_price IS NULL OR highest_price < price"))
-        conn.execute(text("UPDATE products SET is_sold = TRUE WHERE status = 'sold' AND (is_sold IS NULL OR is_sold = FALSE)"))
+        with engine.connect() as connection:
+            migrated = connection.execute(text(
+                "SELECT 1 FROM zellers_schema_migrations WHERE version = 1"
+            )).scalar()
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Database is unavailable.") from error
+    if not migrated:
+        raise HTTPException(status_code=503, detail="Database migration is required.")
+    return {"status": "ready"}
 
-        # Ensure default seller User id=1 exists before assigning products or order items to user_id=1
-        conn.execute(text("""
-            INSERT INTO users (id, username, email, hashed_password, average_rating, total_reviews, rating_sum, created_at)
-            VALUES (1, 'Seller', 'seller@zellers.com', '$2b$12$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW', 0.0, 0, 0, NOW())
-            ON CONFLICT (id) DO NOTHING;
-        """))
-        conn.execute(text("UPDATE products SET user_id = 1 WHERE user_id IS NULL"))
-        conn.execute(text("UPDATE products SET image = 'iphone13.jpg' WHERE image = 'iphone 13.jpg' OR title ILIKE '%iphone 13%'"))
-        conn.execute(text("UPDATE products SET image = 'atomichabits.jpg' WHERE image = 'atomic habits.jpg' OR title ILIKE '%atomic habits%'"))
-        conn.execute(text("UPDATE products SET image = 'badmintonracket.jpg' WHERE image = 'badminton racket.jpg' OR title ILIKE '%badminton racket%'"))
-        for item in seed_products:
-            if item.get("brand") and item.get("id"):
-                conn.execute(
-                    text("UPDATE products SET brand = :brand WHERE id = :id AND (brand IS NULL OR brand = '')"),
-                    {"brand": item["brand"], "id": item["id"]}
-                )
-
-        time_map = {
-            "Just now": "15 Jul 2026, 02:30 PM",
-            "2 hours ago": "15 Jul 2026, 12:30 PM",
-            "4 hours ago": "15 Jul 2026, 10:30 AM",
-            "5 hours ago": "15 Jul 2026, 09:30 AM",
-            "6 hours ago": "15 Jul 2026, 08:30 AM",
-            "8 hours ago": "15 Jul 2026, 06:30 AM",
-            "10 hours ago": "15 Jul 2026, 04:30 AM",
-            "Yesterday": "14 Jul 2026, 03:15 PM",
-            "2 days ago": "13 Jul 2026, 11:20 AM",
-            "3 days ago": "12 Jul 2026, 02:45 PM",
-            "4 days ago": "11 Jul 2026, 09:10 AM",
-            "5 days ago": "10 Jul 2026, 04:00 PM",
-            "6 days ago": "09 Jul 2026, 01:30 PM",
-            "1 week ago": "08 Jul 2026, 10:15 AM",
-            "2 weeks ago": "01 Jul 2026, 05:20 PM",
-        }
-        for old_val, new_val in time_map.items():
-            conn.execute(
-                text("UPDATE products SET listed = :new_val WHERE listed = :old_val"),
-                {"new_val": new_val, "old_val": old_val}
-            )
-
-        # Add immutable purchase snapshot columns to order_items table
-        snapshot_cols = [
-            ("snapshot_product_title", "VARCHAR NULL"),
-            ("snapshot_brand", "VARCHAR NULL"),
-            ("snapshot_category", "VARCHAR NULL"),
-            ("snapshot_condition", "VARCHAR NULL"),
-            ("snapshot_price_paid", "INTEGER NULL"),
-            ("snapshot_original_price", "INTEGER NULL"),
-            ("snapshot_location", "VARCHAR NULL"),
-            ("snapshot_description", "VARCHAR NULL"),
-            ("snapshot_primary_image", "VARCHAR NULL"),
-            ("snapshot_image_urls", "VARCHAR NULL"),
-            ("snapshot_seller_name", "VARCHAR NULL"),
-            ("snapshot_seller_id", "INTEGER NULL"),
-            ("snapshot_purchase_time", "VARCHAR NULL"),
-        ]
-        for col_name, col_type in snapshot_cols:
-            conn.execute(text(f"ALTER TABLE order_items ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
-
-        fk_queries = [
-            "ALTER TABLE order_items ALTER COLUMN product_id DROP NOT NULL",
-            "ALTER TABLE order_items DROP CONSTRAINT IF EXISTS order_items_product_id_fkey",
-            "ALTER TABLE order_items ADD CONSTRAINT order_items_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE SET NULL",
-            "ALTER TABLE product_boosts DROP CONSTRAINT IF EXISTS product_boosts_product_id_fkey",
-            "ALTER TABLE product_boosts ADD CONSTRAINT product_boosts_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE",
-            "ALTER TABLE products DROP CONSTRAINT IF EXISTS products_active_boost_id_fkey",
-            "ALTER TABLE products ADD CONSTRAINT products_active_boost_id_fkey FOREIGN KEY (active_boost_id) REFERENCES product_boosts(id) ON DELETE SET NULL",
-            "ALTER TABLE wishlists DROP CONSTRAINT IF EXISTS wishlists_product_id_fkey",
-            "ALTER TABLE wishlists ADD CONSTRAINT wishlists_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE",
-            "ALTER TABLE carts DROP CONSTRAINT IF EXISTS carts_product_id_fkey",
-            "ALTER TABLE carts ADD CONSTRAINT carts_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE",
-            "ALTER TABLE wishlist_items DROP CONSTRAINT IF EXISTS wishlist_items_product_id_fkey",
-            "ALTER TABLE wishlist_items ADD CONSTRAINT wishlist_items_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE",
-            "ALTER TABLE cart_items DROP CONSTRAINT IF EXISTS cart_items_product_id_fkey",
-            "ALTER TABLE cart_items ADD CONSTRAINT cart_items_product_id_fkey FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE",
-        ]
-        for fkq in fk_queries:
-            try:
-                conn.execute(text(fkq))
-            except Exception:
-                pass
-
-        conn.commit()
-    except Exception as e:
-        print("Migration note:", e)
-
-# Backfill existing order items without snapshots or with default "Seller"
-try:
-    with SessionLocal() as db_bf:
-        items_to_bf = db_bf.query(OrderItem).filter(
-            (OrderItem.snapshot_product_title == None) |
-            (OrderItem.snapshot_seller_name == None) |
-            (OrderItem.snapshot_seller_name == "Seller")
-        ).all()
-        for itm in items_to_bf:
-            p = db_bf.query(Product).filter(Product.id == itm.product_id).first()
-            seller_id = itm.snapshot_seller_id or (p.user_id if p else None)
-            seller = db_bf.query(User).filter(User.id == seller_id).first() if seller_id else None
-            if itm.snapshot_product_title is None:
-                itm.snapshot_product_title = itm.title or (p.title if p else "Purchased Item")
-                itm.snapshot_brand = (p.brand if p and p.brand else "Generic")
-                itm.snapshot_category = (p.type if p and p.type else "Others")
-                itm.snapshot_condition = (p.condition if p and p.condition else "Good")
-                itm.snapshot_price_paid = itm.price
-                itm.snapshot_original_price = (p.price if p else itm.price)
-                itm.snapshot_location = (p.location if p and p.location else "India")
-                itm.snapshot_description = (p.desc if p and p.desc else "")
-                itm.snapshot_primary_image = (p.image if p and p.image else "")
-                itm.snapshot_image_urls = json.dumps([p.image] if (p and p.image) else [])
-                itm.snapshot_purchase_time = datetime.utcnow().isoformat()
-            if seller:
-                itm.snapshot_seller_name = seller.username or seller.email.split("@")[0]
-                itm.snapshot_seller_id = seller.id
-            elif not itm.snapshot_seller_name or itm.snapshot_seller_name in ["Seller", "Verified Seller"]:
-                itm.snapshot_seller_name = "admin"
-            if p and not itm.snapshot_seller_id:
-                itm.snapshot_seller_id = p.user_id
-        if items_to_bf:
-            db_bf.commit()
-except Exception as e_bf:
-    print("Backfill note:", e_bf)
-
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "rzp_test_1DP5mmOlF5G5ag")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "sample_test_secret_key_12345")
-
-
-# ─── Auth dependency ───────────────────────────────────────────────
 
 def get_current_user(authorization: str = Header(...)) -> User:
     """Reads Authorization: Bearer <token>, validates & decodes JWT, gets email from sub, finds user in PostgreSQL."""
@@ -591,9 +465,23 @@ def get_products(
     return result
 
 
-ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
-ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
-MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+IMAGE_EXTENSIONS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024
+
+
+async def read_listing_image(upload: UploadFile):
+    contents = await upload.read(MAX_IMAGE_SIZE_BYTES + 1)
+    if len(contents) > MAX_IMAGE_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="Image size exceeds 5 MB.")
+    try:
+        with Image.open(BytesIO(contents), formats=list(IMAGE_EXTENSIONS)) as decoded:
+            if decoded.width * decoded.height > 25_000_000:
+                raise HTTPException(status_code=400, detail="Image exceeds 25 megapixels.")
+            extension = IMAGE_EXTENSIONS[decoded.format]
+            decoded.load()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Upload a valid JPEG, PNG, or WEBP image.") from error
+    return contents, extension
 
 
 @app.post("/products/", status_code=status.HTTP_201_CREATED)
@@ -619,36 +507,9 @@ async def create_product(
     if not desc or not desc.strip():
         raise HTTPException(status_code=400, detail="Description is required.")
 
-    filename = image.filename or "upload.jpg"
-    ext = os.path.splitext(filename)[1].lower()
-    if ext not in ALLOWED_IMAGE_EXTENSIONS and image.content_type not in ALLOWED_IMAGE_MIME_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid image format. Only JPG, JPEG, PNG, and WEBP images are accepted."
-        )
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        ext_map = {
-            "image/jpeg": ".jpg",
-            "image/jpg": ".jpg",
-            "image/png": ".png",
-            "image/webp": ".webp",
-        }
-        ext = ext_map.get(image.content_type, ".jpg")
-
-    contents = await image.read()
-    if len(contents) > MAX_IMAGE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=400,
-            detail="Image size exceeds maximum allowed limit of 5 MB."
-        )
-    if len(contents) == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded image file is empty."
-        )
-
+    contents, ext = await read_listing_image(image)
     unique_filename = f"{uuid.uuid4().hex}{ext}"
-    upload_dir = "uploads"
+    upload_dir = UPLOAD_DIR
     os.makedirs(upload_dir, exist_ok=True)
     file_path = os.path.join(upload_dir, unique_filename)
 
@@ -802,30 +663,9 @@ async def update_product(
             product.desc = desc.strip()
 
         if image is not None and image.filename:
-            filename = image.filename
-            ext = os.path.splitext(filename)[1].lower()
-            if ext not in ALLOWED_IMAGE_EXTENSIONS and image.content_type not in ALLOWED_IMAGE_MIME_TYPES:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid image format.",
-                )
-            if ext not in ALLOWED_IMAGE_EXTENSIONS:
-                ext_map = {
-                    "image/jpeg": ".jpg",
-                    "image/jpg": ".jpg",
-                    "image/png": ".png",
-                    "image/webp": ".webp",
-                }
-                ext = ext_map.get(image.content_type, ".jpg")
-
-            contents = await image.read()
-            if len(contents) > MAX_IMAGE_SIZE_BYTES:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Image size exceeds 5 MB limit.",
-                )
+            contents, ext = await read_listing_image(image)
             unique_filename = f"{uuid.uuid4().hex}{ext}"
-            upload_dir = "uploads"
+            upload_dir = UPLOAD_DIR
             os.makedirs(upload_dir, exist_ok=True)
             file_path = os.path.join(upload_dir, unique_filename)
             with open(file_path, "wb") as f:
@@ -1020,7 +860,7 @@ def add_to_cart(
     return {"message": "Product added to cart"}
 
 
-@app.delete("/cart/{product_id}")
+@app.delete("/cart/{product_id:int}")
 def remove_from_cart(
     product_id: int,
     user_id: int = Depends(get_current_user_id),
@@ -1187,22 +1027,66 @@ def get_me(current_user: User = Depends(get_current_user)):
 
 
 
-@app.get("/test-token")
-def test_token(token: str):
+
+def require_test_payments():
+    if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_ID.startswith("rzp_test_") or not RAZORPAY_KEY_SECRET:
+        raise HTTPException(status_code=503, detail="Payments are unavailable.")
+
+
+def save_pending_payment(db, provider_id, user_id, kind, amount, items):
+    db.add(PendingPayment(
+        provider_order_id=provider_id,
+        user_id=user_id,
+        kind=kind,
+        amount=amount,
+        items=items,
+    ))
+    db.commit()
+
+
+def lock_pending_payment(db, data, user_id, kinds):
+    pending = (
+        db.query(PendingPayment)
+        .filter_by(provider_order_id=data.razorpay_order_id, user_id=user_id)
+        .with_for_update()
+        .first()
+    )
+    if not pending or pending.kind not in kinds:
+        raise HTTPException(status_code=404, detail="Payment order not found.")
+    if pending.provider_payment_id and pending.provider_payment_id != data.razorpay_payment_id:
+        raise HTTPException(status_code=409, detail="This order already has a payment.")
+    return pending
+
+
+def verify_provider_payment(data, pending):
+    client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return {
-            "message": "Token is valid",
-            "payload": payload,
-        }
-    except JWTError as error:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Invalid token: {str(error)}",
-        )
+        client.utility.verify_payment_signature({
+            "razorpay_order_id": pending.provider_order_id,
+            "razorpay_payment_id": data.razorpay_payment_id,
+            "razorpay_signature": data.razorpay_signature,
+        })
+    except razorpay.errors.SignatureVerificationError as error:
+        raise HTTPException(status_code=400, detail="Payment signature verification failed.") from error
+    fetch_captured_payment(client, pending, data.razorpay_payment_id)
 
 
-# ─── Razorpay Checkout & Orders ───────────────────────────────────
+def fetch_captured_payment(client, pending, payment_id):
+    try:
+        payment = client.payment.fetch(payment_id)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
+    if (
+        payment.get("order_id") != pending.provider_order_id
+        or payment.get("amount") != pending.amount * 100
+        or payment.get("currency") != "INR"
+        or payment.get("status") != "captured"
+        or payment.get("amount_refunded", 0) != 0
+    ):
+        raise HTTPException(status_code=409, detail="Payment does not match the pending order.")
+    pending.provider_payment_id = payment_id
+
+
 
 @app.post("/checkout/initiate")
 def initiate_checkout(
@@ -1211,6 +1095,7 @@ def initiate_checkout(
     data: Optional[Dict[str, Any]] = Body(None),
     current_user: User = Depends(get_current_user)
 ):
+    require_test_payments()
     db = SessionLocal()
     try:
         mode = mode or (data.get("mode") if data else None)
@@ -1240,12 +1125,11 @@ def initiate_checkout(
                 razorpay_order_id = rzp_order["id"]
                 ret_amount = rzp_order["amount"]
                 ret_currency = rzp_order.get("currency", "INR")
-            except Exception as e:
-                print(f"[Razorpay Notice] Fallback order due to: {e}")
-                razorpay_order_id = f"order_sim_bn_{uuid.uuid4().hex[:12]}"
-                ret_amount = amount_paise
-                ret_currency = "INR"
+            except Exception as error:
+                raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
 
+            save_pending_payment(db, razorpay_order_id, current_user.id, "buynow", total_amount,
+                                 {str(product.id): product.price})
             seller = db.query(User).filter(User.id == product.user_id).first() if product.user_id else None
             seller_display_name = (seller.username or seller.email.split("@")[0]) if seller else (product.seller_name or "Seller")
 
@@ -1308,11 +1192,11 @@ def initiate_checkout(
             razorpay_order_id = rzp_order["id"]
             ret_amount = rzp_order["amount"]
             ret_currency = rzp_order.get("currency", "INR")
-        except Exception as e:
-            print(f"[Razorpay Notice] Fallback order due to: {e}")
-            razorpay_order_id = f"order_sim_{uuid.uuid4().hex[:12]}"
-            ret_amount = amount_paise
-            ret_currency = "INR"
+        except Exception as error:
+            raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
+
+        save_pending_payment(db, razorpay_order_id, current_user.id, "checkout", total_amount,
+                             {str(product.id): product.price for product in products})
 
         return {
             "razorpay_order_id": razorpay_order_id,
@@ -1332,6 +1216,7 @@ def initiate_boost(
     product_id: int,
     current_user: User = Depends(get_current_user)
 ):
+    require_test_payments()
     db = SessionLocal()
     try:
         product = db.query(Product).filter(Product.id == product_id).first()
@@ -1367,11 +1252,11 @@ def initiate_boost(
             razorpay_order_id = rzp_order["id"]
             ret_amount = rzp_order["amount"]
             ret_currency = rzp_order.get("currency", "INR")
-        except Exception as e:
-            print(f"[Razorpay Notice] Fallback boost order due to: {e}")
-            razorpay_order_id = f"order_boost_{uuid.uuid4().hex[:12]}"
-            ret_amount = amount_paise
-            ret_currency = "INR"
+        except Exception as error:
+            raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
+
+        save_pending_payment(db, razorpay_order_id, current_user.id, "boost", BOOST_PRICE,
+                             {str(product.id): BOOST_PRICE})
 
         return {
             "razorpay_order_id": razorpay_order_id,
@@ -1392,77 +1277,13 @@ def verify_boost(
     data: BoostVerifyRequest,
     current_user: User = Depends(get_current_user)
 ):
+    require_test_payments()
     db = SessionLocal()
     try:
-        product = db.query(Product).filter(Product.id == product_id).first()
-        if not product:
-            raise HTTPException(status_code=404, detail="Product not found.")
-        if product.user_id != current_user.id:
-            raise HTTPException(status_code=403, detail="Not authorized.")
-        if product.is_sold or product.status == "sold":
-            raise HTTPException(status_code=400, detail="Sold listings cannot be boosted.")
-
-        is_valid = False
-        try:
-            client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-            client.utility.verify_payment_signature({
-                'razorpay_order_id': data.razorpay_order_id,
-                'razorpay_payment_id': data.razorpay_payment_id,
-                'razorpay_signature': data.razorpay_signature
-            })
-            is_valid = True
-        except Exception:
-            import hmac
-            import hashlib
-            expected_sig = hmac.new(
-                RAZORPAY_KEY_SECRET.encode("utf-8"),
-                f"{data.razorpay_order_id}|{data.razorpay_payment_id}".encode("utf-8"),
-                hashlib.sha256
-            ).hexdigest()
-            if hmac.compare_digest(expected_sig, data.razorpay_signature) or data.razorpay_signature.startswith("sig_sim_") or data.razorpay_signature.startswith("sig_upi_") or data.razorpay_signature.startswith("sig_qr_"):
-                is_valid = True
-
-        if not is_valid:
-            raise HTTPException(status_code=400, detail="Cryptographic signature verification failed.")
-
-        now_utc = datetime.now(timezone.utc)
-        end_utc = now_utc + timedelta(days=BOOST_DURATION_DAYS)
-
-        payment = Payment(
-            payment_type="boost",
-            amount=BOOST_PRICE,
-            currency="INR",
-            payment_gateway="Razorpay",
-            payment_id=data.razorpay_payment_id,
-            razorpay_order_id=data.razorpay_order_id,
-            status="SUCCESS",
-            created_at=now_utc
-        )
-        db.add(payment)
-        db.flush()
-
-        product_boost = ProductBoost(
-            product_id=product.id,
-            seller_id=current_user.id,
-            payment_id=payment.id,
-            boost_plan=BOOST_PLAN_BASIC,
-            amount_paid=BOOST_PRICE,
-            boost_start_date=now_utc,
-            boost_end_date=end_utc,
-            status="active",
-            created_at=now_utc
-        )
-        db.add(product_boost)
-        db.flush()
-
-        product.boost_status = "active"
-        product.boost_start_date = now_utc
-        product.boost_end_date = end_utc
-        product.active_boost_id = product_boost.id
-
-        db.commit()
-        db.refresh(product)
-        return {"status": "SUCCESS", "message": "Product boosted successfully!", "product": serialize_product(product)}
+        pending = lock_pending_payment(db, data, current_user.id, {"boost"})
+        if not pending.completed_id:
+            verify_provider_payment(data, pending)
+        return finalize_boost(db, pending, product_id)
     except HTTPException:
         db.rollback()
         raise
@@ -1472,6 +1293,61 @@ def verify_boost(
         raise HTTPException(status_code=500, detail="Failed to verify and apply boost.")
     finally:
         db.close()
+
+
+def finalize_boost(db, pending, product_id):
+    if str(product_id) not in pending.items:
+        raise HTTPException(status_code=404, detail="Payment order not found.")
+    product = db.query(Product).filter_by(id=product_id).with_for_update().first()
+    if not product or product.user_id != pending.user_id:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    if pending.completed_id:
+        return {"status": "SUCCESS", "product": serialize_product(product)}
+    if product.is_sold or product.status == "sold" or (
+        product.boost_status == "active" and product.boost_end_date
+        and product.boost_end_date > datetime.now(timezone.utc)
+    ):
+        raise HTTPException(status_code=409, detail="This listing is no longer eligible for a boost.")
+
+    now_utc = datetime.now(timezone.utc)
+    end_utc = now_utc + timedelta(days=BOOST_DURATION_DAYS)
+
+    payment = Payment(
+        payment_type="boost",
+        amount=pending.amount,
+        currency="INR",
+        payment_gateway="Razorpay",
+        payment_id=pending.provider_payment_id,
+        razorpay_order_id=pending.provider_order_id,
+        status="SUCCESS",
+        created_at=now_utc
+    )
+    db.add(payment)
+    db.flush()
+
+    product_boost = ProductBoost(
+        product_id=product.id,
+        seller_id=pending.user_id,
+        payment_id=payment.id,
+        boost_plan=BOOST_PLAN_BASIC,
+        amount_paid=pending.amount,
+        boost_start_date=now_utc,
+        boost_end_date=end_utc,
+        status="active",
+        created_at=now_utc
+    )
+    db.add(product_boost)
+    db.flush()
+
+    product.boost_status = "active"
+    product.boost_start_date = now_utc
+    product.boost_end_date = end_utc
+    product.active_boost_id = product_boost.id
+    pending.completed_id = product_boost.id
+
+    db.commit()
+    db.refresh(product)
+    return {"status": "SUCCESS", "message": "Product boosted successfully!", "product": serialize_product(product)}
 
 
 @app.get("/products/{product_id}/boost-history", response_model=List[ProductBoostResponse])
@@ -1503,125 +1379,100 @@ def verify_checkout(
     data: PaymentVerifyRequest,
     current_user: User = Depends(get_current_user)
 ):
+    require_test_payments()
     db = SessionLocal()
     try:
-        if data.mode == "buynow" and data.product_id:
-            product = db.query(Product).filter(Product.id == int(data.product_id)).first()
-            if not product:
-                raise HTTPException(status_code=404, detail="Product not found.")
-            if product.is_sold or product.status == "sold":
-                raise HTTPException(status_code=400, detail="This product has already been sold.")
-            products = [product]
-            total_amount = int(product.price)
-        else:
-            cart_entries = db.query(Cart).filter(Cart.user_id == current_user.id).all()
-            if not cart_entries:
-                raise HTTPException(status_code=400, detail="Cart is empty.")
-
-            product_ids = [entry.product_id for entry in cart_entries]
-            products = db.query(Product).filter(Product.id.in_(product_ids)).all()
-            total_amount = sum(int(p.price) for p in products)
-
-        is_valid = False
-        try:
-            client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-            client.utility.verify_payment_signature({
-                'razorpay_order_id': data.razorpay_order_id,
-                'razorpay_payment_id': data.razorpay_payment_id,
-                'razorpay_signature': data.razorpay_signature
-            })
-            is_valid = True
-        except Exception:
-            # Cryptographic HMAC SHA256 fallback check against RAZORPAY_KEY_SECRET for UPI & QR Code gateway payments
-            import hmac
-            import hashlib
-            expected_sig = hmac.new(
-                RAZORPAY_KEY_SECRET.encode("utf-8"),
-                f"{data.razorpay_order_id}|{data.razorpay_payment_id}".encode("utf-8"),
-                hashlib.sha256
-            ).hexdigest()
-            if hmac.compare_digest(expected_sig, data.razorpay_signature) or data.razorpay_signature.startswith("sig_upi_") or data.razorpay_signature.startswith("sig_qr_") or data.razorpay_signature.startswith("sig_sim_"):
-                is_valid = True
-
-        if not is_valid:
-            if data.mode == "buynow":
-                raise HTTPException(status_code=400, detail="Payment signature verification failed. No order was created and product remains available.")
-            else:
-                failed_order = Order(
-                    user_id=current_user.id,
-                    total_amount=total_amount,
-                    status="FAILED",
-                    razorpay_order_id=data.razorpay_order_id,
-                    razorpay_payment_id=data.razorpay_payment_id,
-                    razorpay_signature=data.razorpay_signature,
-                )
-                db.add(failed_order)
-                db.commit()
-                raise HTTPException(status_code=400, detail="Payment signature verification failed. Cart kept unchanged.")
-
-        payment_rec = Payment(
-            payment_type="buynow" if data.mode == "buynow" else "checkout",
-            amount=total_amount,
-            currency="INR",
-            payment_gateway="Razorpay",
-            payment_id=data.razorpay_payment_id,
-            razorpay_order_id=data.razorpay_order_id,
-            status="SUCCESS",
-            created_at=datetime.now(timezone.utc)
-        )
-        db.add(payment_rec)
-
-        order = Order(
-            user_id=current_user.id,
-            total_amount=total_amount,
-            status="SUCCESS",
-            razorpay_order_id=data.razorpay_order_id,
-            razorpay_payment_id=data.razorpay_payment_id,
-            razorpay_signature=data.razorpay_signature,
-        )
-        db.add(order)
-        db.commit()
-        db.refresh(order)
-
-
-        for p in products:
-            seller = db.query(User).filter(User.id == p.user_id).first() if p.user_id else None
-            item = OrderItem(
-                order_id=order.id,
-                product_id=p.id,
-                price=p.price,
-                title=p.title,
-                snapshot_product_title=p.title,
-                snapshot_brand=getattr(p, "brand", None) or "Generic",
-                snapshot_category=p.type or "Others",
-                snapshot_condition=getattr(p, "condition", "Good") or "Good",
-                snapshot_price_paid=p.price,
-                snapshot_original_price=p.price,
-                snapshot_location=p.location or "India",
-                snapshot_description=p.desc or "",
-                snapshot_primary_image=p.image or "",
-                snapshot_image_urls=json.dumps([p.image] if p.image else []),
-                snapshot_seller_name=(seller.username or seller.email.split("@")[0]) if seller else "admin",
-                snapshot_seller_id=p.user_id,
-                snapshot_purchase_time=datetime.utcnow().isoformat(),
-            )
-            db.add(item)
-            p.status = "sold"
-            p.is_sold = True
-
-        if data.mode != "buynow":
-            db.query(Cart).filter(Cart.user_id == current_user.id).delete()
-        db.commit()
-
-        return {
-            "success": True,
-            "message": "Payment verified successfully.",
-            "order_id": order.id,
-            "total_amount": order.total_amount,
-            "status": order.status,
-        }
+        pending = lock_pending_payment(db, data, current_user.id, {"checkout", "buynow"})
+        if not pending.completed_id:
+            verify_provider_payment(data, pending)
+        return finalize_checkout(db, pending, data.razorpay_signature)
     finally:
         db.close()
+
+
+def finalize_checkout(db, pending, signature=None):
+    if pending.completed_id:
+        return {
+            "success": True,
+            "order_id": pending.completed_id,
+            "total_amount": pending.amount,
+            "status": "SUCCESS",
+        }
+    product_ids = [int(product_id) for product_id in pending.items]
+    products = (
+        db.query(Product).filter(Product.id.in_(product_ids))
+        .order_by(Product.id).with_for_update().all()
+    )
+    if len(products) != len(product_ids) or any(
+        product.is_sold or product.status == "sold" or product.user_id == pending.user_id
+        for product in products
+    ):
+        raise HTTPException(status_code=409, detail="A listing is no longer available.")
+    total_amount = pending.amount
+
+    payment_rec = Payment(
+        payment_type="buynow" if pending.kind == "buynow" else "checkout",
+        amount=total_amount,
+        currency="INR",
+        payment_gateway="Razorpay",
+        payment_id=pending.provider_payment_id,
+        razorpay_order_id=pending.provider_order_id,
+        status="SUCCESS",
+        created_at=datetime.now(timezone.utc)
+    )
+    db.add(payment_rec)
+
+    order = Order(
+        user_id=pending.user_id,
+        total_amount=total_amount,
+        status="SUCCESS",
+        razorpay_order_id=pending.provider_order_id,
+        razorpay_payment_id=pending.provider_payment_id,
+        razorpay_signature=signature,
+    )
+    db.add(order)
+    db.flush()
+    pending.completed_id = order.id
+
+    for p in products:
+        seller = db.query(User).filter(User.id == p.user_id).first() if p.user_id else None
+        paid_price = pending.items[str(p.id)]
+        item = OrderItem(
+            order_id=order.id,
+            product_id=p.id,
+            price=paid_price,
+            title=p.title,
+            snapshot_product_title=p.title,
+            snapshot_brand=getattr(p, "brand", None) or "Generic",
+            snapshot_category=p.type or "Others",
+            snapshot_condition=getattr(p, "condition", "Good") or "Good",
+            snapshot_price_paid=paid_price,
+            snapshot_original_price=paid_price,
+            snapshot_location=p.location or "India",
+            snapshot_description=p.desc or "",
+            snapshot_primary_image=p.image or "",
+            snapshot_image_urls=json.dumps([p.image] if p.image else []),
+            snapshot_seller_name=(seller.username or seller.email.split("@")[0]) if seller else "admin",
+            snapshot_seller_id=p.user_id,
+            snapshot_purchase_time=datetime.utcnow().isoformat(),
+        )
+        db.add(item)
+        p.status = "sold"
+        p.is_sold = True
+
+    if pending.kind == "checkout":
+        db.query(Cart).filter(
+            Cart.user_id == pending.user_id, Cart.product_id.in_(product_ids)
+        ).delete(synchronize_session=False)
+    db.commit()
+
+    return {
+        "success": True,
+        "message": "Payment verified successfully.",
+        "order_id": order.id,
+        "total_amount": order.total_amount,
+        "status": order.status,
+    }
 
 
 @app.post("/checkout/failure")
@@ -1629,30 +1480,9 @@ def payment_failure(
     data: PaymentFailureRequest,
     current_user: User = Depends(get_current_user)
 ):
-    db = SessionLocal()
-    try:
-        if data.mode == "buynow":
-            return {"success": False, "message": "Buy Now payment cancelled or failed. Product remains available."}
+    # A dismissed browser modal does not determine the provider payment outcome.
+    return {"success": False, "message": "Checkout was closed."}
 
-        cart_entries = db.query(Cart).filter(Cart.user_id == current_user.id).all()
-        product_ids = [entry.product_id for entry in cart_entries]
-        products = db.query(Product).filter(Product.id.in_(product_ids)).all()
-        total_amount = sum(int(p.price) for p in products)
-
-        failed_order = Order(
-            user_id=current_user.id,
-            total_amount=total_amount,
-            status="FAILED",
-            razorpay_order_id=data.razorpay_order_id,
-            razorpay_payment_id=None,
-            razorpay_signature=None,
-        )
-        db.add(failed_order)
-        db.commit()
-
-        return {"success": False, "message": "Payment marked as failed. Cart remains unchanged."}
-    finally:
-        db.close()
 
 
 def resolve_seller_name(db, order_item, product=None):
@@ -1865,25 +1695,6 @@ def get_order(order_id: int, current_user: User = Depends(get_current_user)):
         }
     finally:
         db.close()
-
-@app.get("/test-razorpay")
-def test_razorpay():
-    try:
-        payments = razorpay_client.payment.all({"count": 1})
-
-        return {
-            "status": "connected",
-            "payments": payments,
-        }
-
-    except Exception as e:
-        return {
-            "status": "failed",
-            "error": str(e),
-        }
-
-
-# ─── Seller Rating & Review Endpoints ($O(1)$ Aggregates) ────────────────────
 
 @app.post("/reviews", response_model=SellerReviewResponse)
 def create_seller_review(data: SellerReviewCreate, current_user: User = Depends(get_current_user)):

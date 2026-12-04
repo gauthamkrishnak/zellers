@@ -13,7 +13,6 @@ import {
   RotateCcw,
   ExternalLink,
   RotateCw,
-  Tag,
   MapPin,
   User,
   AlertCircle,

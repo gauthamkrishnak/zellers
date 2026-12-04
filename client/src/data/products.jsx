@@ -15,7 +15,6 @@ import guitar from "../assets/guitar.jpg";
 
 import hondaactiva from "../assets/hondaactiva.jpg";
 
-import officechair from "../assets/officechair.jpg";
 import oneplus12 from "../assets/oneplus12.jpg";
 import runningshoes from "../assets/runningshoes.jpg";
 import s23 from "../assets/s23.jpg";

@@ -1,33 +1,18 @@
 import { createContext, useContext, useEffect, useState, useCallback } from "react";
 import axios from "axios";
 import { useAuth } from "./AuthContext";
-import { CreditCard, CheckCircle2, XCircle, ShieldCheck, X } from "lucide-react";
+import { XCircle } from "lucide-react";
 import { API_BASE_URL } from "../config";
 
 const CartContext = createContext(null);
 
-const loadRazorpayScript = () => {
-  return new Promise((resolve) => {
-    if (window.Razorpay) {
-      resolve(true);
-      return;
-    }
-    const script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-};
-
 export function CartProvider({ children }) {
   const [cartItems, setCartItems] = useState([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
-  const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [isCheckingOut] = useState(false);
   const [checkoutError, setCheckoutError] = useState(null);
-  const [simulatedModalData, setSimulatedModalData] = useState(null);
   const [unavailableModalOpen, setUnavailableModalOpen] = useState(false);
-  const { getAuthHeaders, isAuthenticated, user } = useAuth();
+  const { getAuthHeaders, isAuthenticated } = useAuth();
 
   // Fetch cart from the backend
   const fetchCart = useCallback(async () => {
@@ -150,57 +135,6 @@ export function CartProvider({ children }) {
       navigate("/checkout/payment");
     } else {
       window.location.href = "/checkout/payment";
-    }
-  };
-
-  const completeSimulatedPayment = async (success) => {
-    if (!simulatedModalData) return;
-    const { data, navigate } = simulatedModalData;
-    setSimulatedModalData(null);
-
-    if (success) {
-      try {
-        setIsCheckingOut(true);
-        const verifyRes = await axios.post(
-          `${API_BASE_URL}/checkout/verify`,
-          {
-            razorpay_order_id: data.razorpay_order_id,
-            razorpay_payment_id: `pay_sim_${Date.now()}`,
-            razorpay_signature: `sig_sim_${Date.now()}`,
-          },
-          { headers: getAuthHeaders() }
-        );
-        if (verifyRes.data && verifyRes.data.success) {
-          await fetchCart();
-          setIsCartOpen(false);
-          setIsCheckingOut(false);
-          if (navigate && typeof navigate === "function") {
-            navigate(`/order-success?order_id=${verifyRes.data.order_id}`);
-          } else {
-            window.location.href = `/order-success?order_id=${verifyRes.data.order_id}`;
-          }
-        }
-      } catch (err) {
-        setCheckoutError(
-          err.response?.data?.detail || "Payment verification failed."
-        );
-        setIsCheckingOut(false);
-      }
-    } else {
-      try {
-        await axios.post(
-          `${API_BASE_URL}/checkout/failure`,
-          {
-            razorpay_order_id: data.razorpay_order_id,
-            error_description: "User simulated payment failure",
-          },
-          { headers: getAuthHeaders() }
-        );
-      } catch (e) {}
-      setCheckoutError(
-        "Payment Failed. Your cart items remain unchanged and safe in your cart."
-      );
-      setIsCheckingOut(false);
     }
   };
 

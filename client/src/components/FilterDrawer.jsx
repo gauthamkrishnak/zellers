@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { X, SlidersHorizontal, RotateCcw } from "lucide-react";
 import FilterSidebar from "./FilterSidebar";

@@ -1,33 +1,35 @@
-"""
-Migration script to:
-1. Drop the 'is_wishlisted' column from the 'products' table
-2. Create 'wishlists' and 'carts' tables
+from sqlalchemy import inspect, text
 
-Run this ONCE: python migrate.py
-"""
-from database import engine, SessionLocal
-from sqlalchemy import text
+from database import engine
 from models import Base
 
+
 def migrate():
-    # Create new tables (wishlists, carts) if they don't exist
-    Base.metadata.create_all(bind=engine)
+    with engine.begin() as connection:
+        # Serialize releases that target the same PostgreSQL database.
+        connection.execute(text("SELECT pg_advisory_xact_lock(1940145227)"))
+        connection.execute(text("""
+            CREATE TABLE IF NOT EXISTS zellers_schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """))
+        applied = connection.execute(text(
+            "SELECT 1 FROM zellers_schema_migrations WHERE version = 1"
+        )).scalar()
+        if applied:
+            return
 
-    db = SessionLocal()
+        Base.metadata.create_all(bind=connection)
+        inspector = inspect(connection)
+        missing = []
+        for table in Base.metadata.tables.values():
+            present = {column["name"] for column in inspector.get_columns(table.name)}
+            missing.extend(f"{table.name}.{column.name}" for column in table.columns if column.name not in present)
+        if missing:
+            raise RuntimeError("Migration baseline requires missing columns to be repaired: " + ", ".join(missing))
+        connection.execute(text("INSERT INTO zellers_schema_migrations (version) VALUES (1)"))
 
-    # Drop is_wishlisted column from products (if it exists)
-    try:
-        db.execute(text(
-            "ALTER TABLE products DROP COLUMN IF EXISTS is_wishlisted"
-        ))
-        db.commit()
-        print("[OK] Dropped 'is_wishlisted' column from products table")
-    except Exception as e:
-        db.rollback()
-        print(f"[WARN] Could not drop is_wishlisted column: {e}")
-
-    db.close()
-    print("[OK] Migration complete! New tables created: wishlists, carts")
 
 if __name__ == "__main__":
     migrate()

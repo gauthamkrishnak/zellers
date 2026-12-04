@@ -1,4 +1,3 @@
-import React from "react";
 import { useNavigate } from "react-router-dom";
 import { getImageUrl } from "../config";
 import {
@@ -9,7 +8,6 @@ import {
   CreditCard,
   AlertCircle,
   CheckCircle2,
-  Tag,
   Heart,
 } from "lucide-react";
 import { useCart } from "../context/CartContext";

@@ -19,7 +19,6 @@ import {
   Check,
   Sparkles,
   Award,
-  Calendar,
   Lock,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";

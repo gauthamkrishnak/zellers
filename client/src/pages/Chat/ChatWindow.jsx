@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useDispatch, useSelector } from "react-redux";
 import { 
@@ -11,7 +11,7 @@ import {
 } from "../../features/chat/chatSlice";
 import { useAuth } from "../../context/AuthContext";
 import { Send, ArrowLeft, ShieldCheck, AlertCircle, Package } from "lucide-react";
-import { getWebSocketUrl, getImageUrl } from "../../config";
+import { API_BASE_URL, getWebSocketUrl, getImageUrl } from "../../config";
 
 const ChatWindow = () => {
   const { conversationId } = useParams();
@@ -21,7 +21,7 @@ const ChatWindow = () => {
   const { activeConversation, messages, detailStatus } = useSelector((state) => state.chat);
   
   const [inputText, setInputText] = useState("");
-  const [ws, setWs] = useState(null);
+  const socketRef = useRef(null);
   const messagesEndRef = useRef(null);
 
   // Fetch details on mount
@@ -37,27 +37,40 @@ const ChatWindow = () => {
     const token = localStorage.getItem("access_token");
     if (!token) return;
 
-    const socket = new WebSocket(getWebSocketUrl());
+    const controller = new AbortController();
+    let socket;
 
-    socket.onopen = () => {
-      console.log("Chat WS Connected");
-    };
+    async function connect() {
+      try {
+        const response = await fetch(`${API_BASE_URL}/chat/socket-token`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const { token: socketToken } = await response.json();
+        if (controller.signal.aborted) return;
 
-    socket.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      if (payload.type === "MESSAGE") {
-        // Dispatch to redux so both the active window and the conversation list update
-        dispatch(receiveMessage(payload.data));
-      } else if (payload.type === "STATUS_CHANGE") {
-        // Handled automatically if we refetch or you can dispatch a status update action
-        dispatch(fetchConversationDetails(conversationId));
+        socket = new WebSocket(getWebSocketUrl(socketToken));
+        socketRef.current = socket;
+        socket.onmessage = (event) => {
+          const payload = JSON.parse(event.data);
+          if (payload.type === "MESSAGE") {
+            dispatch(receiveMessage(payload.data));
+          } else if (payload.type === "STATUS_CHANGE") {
+            dispatch(fetchConversationDetails(conversationId));
+          }
+        };
+      } catch {
+        // Sending messages still works through the REST endpoint.
       }
-    };
+    }
 
-    setWs(socket);
-
+    connect();
     return () => {
-      socket.close();
+      controller.abort();
+      socketRef.current = null;
+      socket?.close();
     };
   }, [conversationId, dispatch]);
 
@@ -71,6 +84,7 @@ const ChatWindow = () => {
     if (!inputText.trim()) return;
 
     // Send via REST (fallback) or WS
+    const ws = socketRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({
         type: "MESSAGE",

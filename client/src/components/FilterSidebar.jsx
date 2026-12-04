@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Search,
   Check,
-  Sparkles,
   MapPin,
   Tag,
   DollarSign,
@@ -15,12 +14,10 @@ import {
   SlidersHorizontal,
   TrendingDown,
   Info,
-  Filter,
-  X,
   ArrowUpDown,
   Box,
 } from "lucide-react";
-import { CATEGORIES, CATEGORY_ITEMS } from "../constants/brands";
+import { CATEGORY_ITEMS } from "../constants/brands";
 import { CONDITIONS as SELL_CONDITIONS } from "./SellItemModal";
 import { API_BASE_URL } from "../config";
 

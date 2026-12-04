@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import axios from "axios";
 import { API_BASE_URL } from "../config";
@@ -7,7 +7,6 @@ import {
   Package,
   ArrowRight,
   Home,
-  ShieldCheck,
   Receipt,
   Loader2,
 } from "lucide-react";

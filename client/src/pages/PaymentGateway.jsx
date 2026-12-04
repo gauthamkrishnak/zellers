@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
 import { API_BASE_URL } from "../config";
@@ -18,7 +18,7 @@ import { useCart } from "../context/CartContext";
 export default function PaymentGateway() {
   const navigate = useNavigate();
   const { getAuthHeaders, user } = useAuth();
-  const { cartItems, fetchCart, setIsCartOpen } = useCart();
+  const { cartItems, fetchCart } = useCart();
 
   const [loadingOrder, setLoadingOrder] = useState(true);
   const [orderData, setOrderData] = useState(null);
@@ -132,19 +132,7 @@ export default function PaymentGateway() {
         );
       },
       modal: {
-        ondismiss: async function () {
-          try {
-            await axios.post(
-              `${API_BASE_URL}/checkout/failure`,
-              {
-                razorpay_order_id: orderData.razorpay_order_id,
-                error_description: "Payment modal dismissed by user",
-                mode: orderData?.mode || mode,
-                product_id: orderData?.product_id || (productId ? parseInt(productId, 10) : null),
-              },
-              { headers: getAuthHeaders() }
-            );
-          } catch (e) {}
+        ondismiss: function () {
           setErrorMessage("Payment cancelled.");
         },
       },

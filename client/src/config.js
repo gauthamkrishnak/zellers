@@ -1,7 +1,6 @@
 export const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 
-export const getWebSocketUrl = () => {
-  const token = localStorage.getItem("access_token");
+export const getWebSocketUrl = (token) => {
   let wsProtocol = "ws:";
   let host = window.location.host;
 
@@ -17,7 +16,7 @@ export const getWebSocketUrl = () => {
     wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   }
   
-  return `${wsProtocol}//${host}/ws/chat?token=${token || ""}`;
+  return `${wsProtocol}//${host}/ws/chat?token=${encodeURIComponent(token)}`;
 };
 
 export const getImageUrl = (imagePath) => {

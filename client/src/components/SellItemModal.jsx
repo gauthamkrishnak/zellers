@@ -18,7 +18,6 @@ import {
   Trophy,
   Eye,
   Clock,
-  Zap,
 } from "lucide-react";
 import axios from "axios";
 import { useAuth } from "../context/AuthContext";

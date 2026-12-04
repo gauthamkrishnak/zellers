@@ -34,10 +34,10 @@ WebSocket
     ERROR           { type, data: { message } }
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from jose import JWTError, jwt
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
@@ -70,14 +70,20 @@ def get_db():
         db.close()
 
 
-def _get_current_user_from_token(token: str, db: Session) -> User:
+def _get_current_user_from_token(token: str, db: Session, audience: Optional[str] = None) -> User:
     """Decode a JWT and return the corresponding User. Raises HTTPException on failure."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
     )
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+            audience=audience,
+            options={"require_aud": audience is not None, "require_exp": True},
+        )
         user_id: int = payload.get("user_id")
         if user_id is None:
             raise credentials_exception
@@ -159,7 +165,7 @@ def _assert_transition(current: ConversationStatus, target: ConversationStatus):
 @router.post("/chat/conversations", status_code=201)
 def create_conversation(
     body: ConversationCreate,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """
@@ -251,7 +257,7 @@ def create_conversation(
 def list_conversations(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """
@@ -289,7 +295,7 @@ def list_conversations(
 @router.get("/chat/conversations/{conversation_id}")
 def get_conversation(
     conversation_id: int,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """
@@ -359,7 +365,7 @@ def get_conversation(
 @router.post("/chat/conversations/{conversation_id}/accept")
 async def accept_conversation(
     conversation_id: int,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """Seller accepts a PENDING conversation -> ACTIVE."""
@@ -410,7 +416,7 @@ async def accept_conversation(
 @router.post("/chat/conversations/{conversation_id}/reject")
 async def reject_conversation(
     conversation_id: int,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """Seller rejects a PENDING conversation -> REJECTED."""
@@ -458,7 +464,7 @@ async def reject_conversation(
 @router.post("/chat/messages", status_code=201)
 async def send_message(
     body: MessageCreate,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """
@@ -537,7 +543,7 @@ async def send_message(
 def list_notifications(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """List notifications for the current user, newest first."""
@@ -577,7 +583,7 @@ def list_notifications(
 @router.put("/notifications/{notification_id}/read")
 def mark_notification_read(
     notification_id: int,
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """Mark a single notification as read."""
@@ -592,11 +598,11 @@ def mark_notification_read(
         notif.is_read = True
         db.commit()
         return {"id": notif.id, "is_read": True}
-    return {"status": "not_found"}
+    raise HTTPException(status_code=404, detail="Notification not found.")
 
 @router.put("/notifications/read-all")
 def mark_all_notifications_read(
-    Authorization: str = "",
+    Authorization: str = Header(default=""),
     db: Session = Depends(get_db),
 ):
     """Mark all notifications for the current user as read."""
@@ -615,6 +621,18 @@ def mark_all_notifications_read(
 # WebSocket Handler
 # ---------------------------------------------------------------------------
 
+@router.post("/chat/socket-token")
+def create_socket_token(authorization: str = Header(...), db: Session = Depends(get_db)):
+    user = _require_auth(authorization, db)
+    expires = datetime.now(timezone.utc) + timedelta(seconds=30)
+    token = jwt.encode(
+        {"user_id": user.id, "aud": "zellers-chat", "exp": expires},
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    return {"token": token}
+
+
 @router.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket, token: str = Query(...)):
     """
@@ -629,7 +647,7 @@ async def websocket_chat(websocket: WebSocket, token: str = Query(...)):
     # Authenticate before accepting the connection
     db = SessionLocal()
     try:
-        current_user = _get_current_user_from_token(token, db)
+        current_user = _get_current_user_from_token(token, db, audience="zellers-chat")
     except HTTPException:
         await websocket.close(code=4001)
         db.close()

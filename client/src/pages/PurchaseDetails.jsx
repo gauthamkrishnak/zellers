@@ -19,10 +19,8 @@ import {
   CreditCard,
   FileText,
   AlertCircle,
-  PackageCheck,
   Info,
 } from "lucide-react";
-import { motion } from "framer-motion";
 
 export default function PurchaseDetails() {
   const { orderId, productId } = useParams();

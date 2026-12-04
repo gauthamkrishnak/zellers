@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Heart, MapPin, Megaphone, ShieldCheck, TrendingDown, Star } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
@@ -15,11 +15,10 @@ function ProductCard(props) {
   const currentPrice = props.current_price !== undefined ? props.current_price : price;
   const isSold = Boolean(props.is_sold || props.status === "sold");
 
-  const [isWishlisted, setIsWishlisted] = useState(props.is_wishlisted);
-
-  useEffect(() => {
-    setIsWishlisted(props.is_wishlisted);
-  }, [props.is_wishlisted]);
+  const [wishlistUpdate, setWishlistUpdate] = useState(null);
+  const isWishlisted = wishlistUpdate?.id === id && wishlistUpdate?.previous === props.is_wishlisted
+    ? wishlistUpdate.value
+    : props.is_wishlisted;
 
   const handleCardClick = () => {
     if (isSold) return;
@@ -45,7 +44,11 @@ function ProductCard(props) {
         },
       );
 
-      setIsWishlisted(response.data.is_wishlisted);
+      setWishlistUpdate({
+        id,
+        previous: props.is_wishlisted,
+        value: response.data.is_wishlisted,
+      });
       refreshWishlist();
 
       if (props.onWishlistToggle) {

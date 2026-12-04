@@ -1,9 +1,6 @@
-import React from "react";
 import {
   UserCheck,
   Star,
-  Package,
-  MessageSquare,
   UserRound,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
