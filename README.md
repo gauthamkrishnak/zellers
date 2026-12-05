@@ -18,6 +18,14 @@ Cart and buy-now checkout hold listings for 15 minutes. A retry with the same bu
 
 Run `python payment_events.py` from `backend/` as a separate worker against the same PostgreSQL database. Set `RAZORPAY_WEBHOOK_SECRET` on the API and subscribe the staging Razorpay account to `payment.captured` at `/webhooks/razorpay`. The browser callback also queues verified checkout payments. If a matched capture cannot be fulfilled, the worker requests a full test refund and polls its status. Review events marked `needs_review` and use the reconciliation command if both confirmation paths were missed.
 
+## Hosted web app
+
+The root `render.yaml` defines a free demo with a React static site, a Free FastAPI service, and a Free PostgreSQL database. It targets the `develop` branch and disables automatic deploys. The static build excludes the unreferenced résumé PDF from the published files.
+
+When applying the Blueprint, set `VITE_API_URL` to the API's public HTTPS URL and `CORS_ALLOWED_ORIGINS` to the frontend's public HTTPS origin. With the default names these are normally `https://zellers-api.onrender.com` and `https://zellers-web.onrender.com`. Check the assigned URLs in Render and redeploy the affected services if they differ. The API runs migrations before starting Uvicorn. The new database starts empty and expires after 30 days. Treat uploaded images as temporary because the free API filesystem resets on restarts, redeploys, and idle spin-downs.
+
+The free demo leaves payment credentials unset. Hosted payment testing needs a separately provisioned worker running `python payment_events.py` with Razorpay test credentials and the same database.
+
 ## Checks
 
 Run `npm run build` and `npm run lint` from `client/`. Run `python -m unittest test_checkout` from `backend/` with a migrated disposable PostgreSQL database. The integration test writes fixture records.

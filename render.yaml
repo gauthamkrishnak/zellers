@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: zellers-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: develop
+    autoDeployTrigger: "off"
+    healthCheckPath: /ready
+    dockerCommand: /bin/sh -c 'python migrate.py && exec uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}"'
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: zellers-postgres
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+
+  - type: web
+    name: zellers-web
+    runtime: static
+    branch: develop
+    rootDir: client
+    autoDeployTrigger: "off"
+    buildCommand: npm ci && npm run build && rm -f -- "dist/gautham krishna k resume -final.pdf"
+    staticPublishPath: ./dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NODE_VERSION
+        value: 24.16.0
+      - key: VITE_API_URL
+        sync: false
+
+databases:
+  - name: zellers-postgres
+    plan: free
+    region: singapore
+    databaseName: zellers
+    ipAllowList: []
