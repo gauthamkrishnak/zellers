@@ -18,7 +18,7 @@ REST Routes
 
 WebSocket
 ---------
-  WS     /ws/chat?token=<jwt_token>
+  WS     /ws/chat
 
   Client -> Server event types:
     MESSAGE   { type, conversation_id, content }
@@ -38,17 +38,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
-from auth import SECRET_KEY, ALGORITHM
+from auth import SECRET_KEY, ALGORITHM, decode_token
 from database import SessionLocal
 from models import (
     Conversation, ConversationStatus, ConversationType,
     Message, Notification, NotificationType, Product, User,
 )
 from notifications import NotificationService, manager
+from security import ALLOWED_ORIGINS
 from schemas import (
     ConversationCreate, ConversationDetailResponse, ConversationListItem,
     MessageCreate, MessageResponse, NotificationResponse,
@@ -77,17 +79,11 @@ def _get_current_user_from_token(token: str, db: Session, audience: Optional[str
         detail="Could not validate credentials",
     )
     try:
-        payload = jwt.decode(
-            token,
-            SECRET_KEY,
-            algorithms=[ALGORITHM],
-            audience=audience,
-            options={"require_aud": audience is not None, "require_exp": True},
-        )
+        payload = decode_token(token, audience)
         user_id: int = payload.get("user_id")
         if user_id is None:
             raise credentials_exception
-    except JWTError:
+    except InvalidTokenError:
         raise credentials_exception
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -634,26 +630,38 @@ def create_socket_token(authorization: str = Header(...), db: Session = Depends(
 
 
 @router.websocket("/ws/chat")
-async def websocket_chat(websocket: WebSocket, token: str = Query(...)):
+async def websocket_chat(websocket: WebSocket):
     """
     Unified WebSocket endpoint for real-time chat events.
-    Authenticated via ?token=<jwt_token> query parameter.
+    Authenticated with a short-lived credential in the requested subprotocols.
 
     Accepted client events:
       MESSAGE   { type, conversation_id, content }
       TYPING    { type, conversation_id, is_typing }
       READ      { type, conversation_id }
     """
+    protocols = [
+        value.strip()
+        for header in websocket.headers.getlist("sec-websocket-protocol")
+        for value in header.split(",")
+    ]
+    if (
+        websocket.headers.get("origin") not in ALLOWED_ORIGINS
+        or len(protocols) != 2 or protocols[0] != "zellers-chat"
+    ):
+        await websocket.close(code=1008)
+        return
+
     # Authenticate before accepting the connection
     db = SessionLocal()
     try:
-        current_user = _get_current_user_from_token(token, db, audience="zellers-chat")
+        current_user = _get_current_user_from_token(protocols[1], db, audience="zellers-chat")
     except HTTPException:
         await websocket.close(code=4001)
         db.close()
         return
 
-    await manager.connect(websocket, current_user.id)
+    await manager.connect(websocket, current_user.id, subprotocol="zellers-chat")
     try:
         while True:
             data = await websocket.receive_json()
@@ -675,7 +683,7 @@ async def websocket_chat(websocket: WebSocket, token: str = Query(...)):
         pass
     except Exception as exc:
         try:
-            await websocket.send_json({"type": "ERROR", "data": {"message": str(exc)}})
+            await websocket.send_json({"type": "ERROR", "data": {"message": "Chat request failed."}})
         except Exception:
             pass
     finally:

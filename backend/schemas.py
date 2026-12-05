@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional, List, Union, Dict
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 
 
 
@@ -8,6 +8,13 @@ class UserRegister(BaseModel):
     email: EmailStr
     password: str
     username: Optional[str] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value) < 8 or len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at least 8 characters and at most 72 UTF-8 bytes.")
+        return value
 
 
 

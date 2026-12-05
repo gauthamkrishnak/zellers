@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone
 import bcrypt
 from dotenv import load_dotenv
-from jose import jwt
+import jwt
 
 load_dotenv()
 SECRET_KEY = os.getenv("JWT_SECRET", "")
@@ -39,3 +39,13 @@ def create_access_token(data: dict):
     payload.update({"exp": expiry})
 
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+def decode_token(token: str, audience: str | None = None) -> dict:
+    required_claims = ["exp", "aud"] if audience else ["exp"]
+    return jwt.decode(
+        token,
+        SECRET_KEY,
+        algorithms=[ALGORITHM],
+        audience=audience,
+        options={"require": required_claims},
+    )

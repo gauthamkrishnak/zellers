@@ -35,8 +35,8 @@ class ConnectionManager:
         # user_id -> set of connected WebSocket objects
         self._connections: Dict[int, Set[WebSocket]] = {}
 
-    async def connect(self, websocket: WebSocket, user_id: int):
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, user_id: int, subprotocol: str):
+        await websocket.accept(subprotocol=subprotocol)
         if user_id not in self._connections:
             self._connections[user_id] = set()
         self._connections[user_id].add(websocket)

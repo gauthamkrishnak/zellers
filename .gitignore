@@ -1,1 +1,6 @@
 node_modules/
+/.local-private/
+/backend/zellers.db
+.env
+.env.*
+!.env.example

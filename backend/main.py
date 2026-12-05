@@ -1,4 +1,5 @@
 import os
+import logging
 from io import BytesIO
 from pathlib import Path
 import uuid
@@ -9,6 +10,8 @@ import razorpay
 from PIL import Image, UnidentifiedImageError
 from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, status, Body, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy import text, or_, and_, func, case
 from sqlalchemy.orm import joinedload
 from database import engine, SessionLocal
@@ -24,11 +27,12 @@ from review_helpers import update_seller_rating_on_create, update_seller_rating_
 from constants import CATEGORIES, CATEGORY_BRAND_MAPPING, BOOST_PRICE, BOOST_DURATION_DAYS, BOOST_PLAN_BASIC
 
 from auth import hash_password, verify_password, create_access_token
-from jose import jwt, JWTError
-from auth import SECRET_KEY, ALGORITHM
+from jwt import InvalidTokenError
+from auth import decode_token
 from chat import router as chat_router
 from tasks import periodic_expire_task
 from payment_events import enqueue_capture, receive_webhook
+from security import ALLOWED_ORIGINS, PRODUCTION
 from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from typing import Optional, List, Dict, Any
@@ -38,25 +42,42 @@ load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET")
 
-app = FastAPI()
+logger = logging.getLogger(__name__)
+app = FastAPI(
+    docs_url=None if PRODUCTION else "/docs",
+    redoc_url=None if PRODUCTION else "/redoc",
+    openapi_url=None if PRODUCTION else "/openapi.json",
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request, error):
+    return JSONResponse(status_code=422, content={
+        "detail": [
+            {"loc": item["loc"], "msg": item["msg"], "type": item["type"]}
+            for item in error.errors()
+        ],
+    })
+
+
+@app.middleware("http")
+async def protect_response(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if not request.url.path.startswith("/uploads/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(periodic_expire_task())
 
-# Allow React frontend to call this backend
-origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
-cors_allowed = os.getenv("CORS_ALLOWED_ORIGINS")
-if cors_allowed:
-    origins.extend([o.strip() for o in cors_allowed.split(",") if o.strip()])
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -88,7 +109,7 @@ def readiness():
     return {"status": "ready"}
 
 
-def get_current_user(authorization: str = Header(...)) -> User:
+def get_current_user(authorization: str = Header(default="")) -> User:
     """Reads Authorization: Bearer <token>, validates & decodes JWT, gets email from sub, finds user in PostgreSQL."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
@@ -100,7 +121,7 @@ def get_current_user(authorization: str = Header(...)) -> User:
     token = authorization.split(" ", 1)[1]
 
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = decode_token(token)
         email = payload.get("sub")
         if not email:
             raise HTTPException(
@@ -108,7 +129,7 @@ def get_current_user(authorization: str = Header(...)) -> User:
                 detail="Could not validate credentials",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-    except JWTError:
+    except InvalidTokenError:
         raise HTTPException(
             status_code=401,
             detail="Could not validate credentials",
@@ -296,7 +317,7 @@ def get_optional_user_id_from_header(authorization: Optional[str]) -> Optional[i
         return None
     try:
         token = authorization.split(" ", 1)[1]
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = decode_token(token)
         user_id = payload.get("user_id")
         if user_id:
             return int(user_id)
@@ -363,7 +384,7 @@ def check_and_expire_boosts(db):
             db.commit()
     except Exception as e:
         db.rollback()
-        print(f"[Boost Expiry Check Notice] {e}")
+        logger.error("Boost expiry check failed (%s)", type(e).__name__)
 
 
 @app.get("/products/")
@@ -576,7 +597,7 @@ def get_product(
     if authorization and authorization.startswith("Bearer "):
         try:
             token = authorization.split(" ", 1)[1]
-            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+            payload = decode_token(token)
             user_id = int(payload.get("sub"))
             is_wishlisted = (
                 db.query(Wishlist)
@@ -587,7 +608,7 @@ def get_product(
                 .first()
                 is not None
             )
-        except (JWTError, ValueError, TypeError):
+        except (InvalidTokenError, ValueError, TypeError):
             pass
 
     result = serialize_product(product, is_wishlisted=is_wishlisted)
@@ -716,8 +737,8 @@ def delete_product(product_id: int, current_user: User = Depends(get_current_use
         raise
     except Exception as e:
         db.rollback()
-        print("Error deleting product:", e)
-        raise HTTPException(status_code=500, detail=f"Failed to delete listing: {str(e)}")
+        logger.error("Listing deletion failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to delete listing.") from None
     finally:
         db.close()
 
@@ -1344,7 +1365,7 @@ def verify_boost(
         raise
     except Exception as e:
         db.rollback()
-        print(f"[Boost Verification Error] {e}")
+        logger.error("Boost verification failed (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to verify and apply boost.")
     finally:
         db.close()

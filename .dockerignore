@@ -1,7 +1,12 @@
 .git
+.local-private
 .venv
 node_modules
 client
+backend/uploads
 **/__pycache__
 **/.env
+**/.env.*
+**/*.pem
+**/*.key
 **/*.db

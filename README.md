@@ -26,6 +26,8 @@ When applying the Blueprint, set `VITE_API_URL` to the API's public HTTPS URL an
 
 The free demo leaves payment credentials unset. Hosted payment testing needs a separately provisioned worker running `python payment_events.py` with Razorpay test credentials and the same database.
 
+The Blueprint sets `APP_ENV=production`. Provide an exact HTTPS frontend origin in `CORS_ALLOWED_ORIGINS` and keep database, JWT, and Razorpay secrets in the host's environment settings. In the frontend, set only the public API URL through `VITE_API_URL`. Deploy the API and frontend together when rolling out the chat handshake change.
+
 ## Checks
 
-Run `npm run build` and `npm run lint` from `client/`. Run `python -m unittest test_checkout` from `backend/` with a migrated disposable PostgreSQL database. The integration test writes fixture records.
+Run `npm run build` and `npm run lint` from `client/`. Install `requirements-test.txt` and run `python -m unittest test_checkout test_security` from `backend/` with a migrated disposable PostgreSQL database. The integration tests write fixture records.

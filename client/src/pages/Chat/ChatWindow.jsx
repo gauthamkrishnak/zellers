@@ -51,7 +51,7 @@ const ChatWindow = () => {
         const { token: socketToken } = await response.json();
         if (controller.signal.aborted) return;
 
-        socket = new WebSocket(getWebSocketUrl(socketToken));
+        socket = new WebSocket(getWebSocketUrl(), ["zellers-chat", socketToken]);
         socketRef.current = socket;
         socket.onmessage = (event) => {
           const payload = JSON.parse(event.data);
