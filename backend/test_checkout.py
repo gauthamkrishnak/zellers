@@ -1,4 +1,9 @@
 import asyncio
+import hashlib
+import hmac
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import unittest
 from types import SimpleNamespace
@@ -13,11 +18,133 @@ from chat import _get_current_user_from_token, create_socket_token
 from database import SessionLocal
 import main
 from reconcile_payment import reconcile
-from models import Cart, OrderItem, Payment, PendingPayment, Product, User
+from models import Cart, ListingReservation, OrderItem, Payment, PaymentEvent, PendingPayment, Product, User
+from payment_events import process_next, receive_webhook
 from schemas import PaymentVerifyRequest
 
 
 class CheckoutTests(unittest.TestCase):
+    def test_signed_webhook_completes_checkout_without_browser_and_deduplicates(self):
+        self.run_capture_event(sold=False)
+
+    def test_signed_webhook_refunds_captured_payment_for_unavailable_listing(self):
+        self.run_capture_event(sold=True)
+
+    def run_capture_event(self, sold):
+        suffix = uuid4().hex
+        order_id, payment_id = f"order_{suffix}", f"pay_{suffix}"
+        body = json.dumps({
+            "event": "payment.captured",
+            "payload": {"payment": {"entity": {"order_id": order_id, "id": payment_id}}},
+        }).encode()
+        signature = hmac.new(b"test-webhook-secret", body, hashlib.sha256).hexdigest()
+        with SessionLocal() as db:
+            buyer = User(email=f"event-{suffix}@example.com", hashed_password="unused")
+            listing = Product(title="Webhook listing", price=100, is_sold=sold)
+            db.add_all([buyer, listing])
+            db.flush()
+            main.save_pending_payment(db, order_id, buyer.id, "buynow", 100, {str(listing.id): 100})
+            with patch.dict("os.environ", {"RAZORPAY_WEBHOOK_SECRET": "test-webhook-secret"}):
+                with self.assertRaises(HTTPException):
+                    receive_webhook(db, body, "invalid", f"evt_{suffix}")
+                receive_webhook(db, body, signature, f"evt_{suffix}")
+                receive_webhook(db, body, signature, f"evt_{suffix}")
+
+        with patch("main.razorpay.Client") as factory:
+            client = factory.return_value
+            client.payment.fetch.return_value = {
+                "id": payment_id, "order_id": order_id, "amount": 10000,
+                "currency": "INR", "status": "captured",
+            }
+            client.payment.refund.side_effect = [
+                TimeoutError("provider response lost"),
+                {"id": f"rfnd_{suffix}", "status": "processed"},
+            ]
+            self.assertTrue(process_next(client))
+            if sold:
+                with self.assertLogs("payment_events", level="ERROR"):
+                    self.assertTrue(process_next(client))
+                with SessionLocal() as db:
+                    event = db.get(PaymentEvent, payment_id)
+                    self.assertEqual(event.status, "refund_pending")
+                    event.next_attempt = datetime.now(timezone.utc)
+                    db.commit()
+                self.assertTrue(process_next(client))
+                self.assertEqual(client.payment.refund.call_count, 2)
+                self.assertEqual(client.payment.refund.call_args_list[0], client.payment.refund.call_args_list[1])
+                client.payment.refund.assert_called_with(
+                    payment_id, {"speed": "normal"}, headers={
+                        "X-Refund-Idempotency": hashlib.sha256(
+                            f"zellers-full-refund:{payment_id}".encode()
+                        ).hexdigest(),
+                    },
+                )
+            else:
+                client.payment.refund.assert_not_called()
+            self.assertFalse(process_next(client))
+
+        with SessionLocal() as db:
+            self.assertEqual(db.get(PaymentEvent, payment_id).status, "refunded" if sold else "fulfilled")
+            self.assertEqual(bool(db.get(PendingPayment, order_id).completed_id), not sold)
+    def test_buyers_cannot_start_two_payments_for_the_same_listing(self):
+        suffix = uuid4().hex
+        first_order = f"order_first_{suffix}"
+        second_order = f"order_second_{suffix}"
+        with SessionLocal() as db:
+            buyers = [User(email=f"{index}-{suffix}@example.com", hashed_password="unused") for index in range(2)]
+            listing = Product(title="Reserved item", price=100)
+            db.add_all([*buyers, listing])
+            db.flush()
+            users = [SimpleNamespace(id=buyer.id) for buyer in buyers]
+            listing_id = listing.id
+            db.commit()
+
+        def attempt(buyer):
+            try:
+                return main.initiate_checkout("buynow", str(listing_id), None, buyer)
+            except HTTPException as error:
+                return error.status_code
+
+        with (
+            patch.object(main, "RAZORPAY_KEY_ID", "rzp_test_ci"),
+            patch.object(main, "RAZORPAY_KEY_SECRET", "test-secret"),
+            patch.object(main.razorpay, "Client") as client,
+        ):
+            create = client.return_value.order.create
+            create.side_effect = [{"id": first_order}, {"id": second_order}]
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                outcomes = list(workers.map(attempt, users))
+            self.assertEqual(outcomes.count(409), 1)
+            winner = users[0] if isinstance(outcomes[0], dict) else users[1]
+            other = users[1] if winner is users[0] else users[0]
+            self.assertEqual(attempt(winner)["razorpay_order_id"], first_order)
+            self.assertEqual(create.call_count, 1)
+
+            with SessionLocal() as db:
+                reservation = db.get(ListingReservation, listing_id)
+                reservation.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                db.commit()
+
+            self.assertEqual(attempt(other)["razorpay_order_id"], second_order)
+            self.assertEqual(create.call_count, 2)
+            client.return_value.payment.fetch.return_value = {
+                "order_id": first_order,
+                "amount": 10000,
+                "currency": "INR",
+                "status": "captured",
+            }
+            with self.assertRaises(HTTPException) as late_payment:
+                main.verify_checkout(PaymentVerifyRequest(
+                    razorpay_order_id=first_order,
+                    razorpay_payment_id=f"pay_{suffix}",
+                    razorpay_signature="provider-signature",
+                ), winner)
+            self.assertEqual(late_payment.exception.status_code, 409)
+
+        with SessionLocal() as db:
+            self.assertFalse(db.get(Product, listing_id).is_sold)
+            self.assertEqual(db.get(ListingReservation, listing_id).provider_order_id, second_order)
+
     def test_chat_credentials_have_distinct_audience(self):
         with SessionLocal() as db:
             user = User(email=f"chat-{uuid4().hex}@example.com", hashed_password="unused")

@@ -150,6 +150,27 @@ class PendingPayment(Base):
     completed_id = Column(Integer, nullable=True)
 
 
+class ListingReservation(Base):
+    __tablename__ = "listing_reservations"
+
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)
+    provider_order_id = Column(String, ForeignKey("pending_payments.provider_order_id"), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class PaymentEvent(Base):
+    __tablename__ = "payment_events"
+
+    payment_id = Column(String, primary_key=True)
+    event_id = Column(String, unique=True, nullable=True)
+    provider_order_id = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="queued")
+    refund_id = Column(String, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    next_attempt = Column(DateTime(timezone=True), nullable=False,
+                          default=lambda: datetime.now(timezone.utc), index=True)
+
+
 class Payment(Base):
     __tablename__ = "payments"
 

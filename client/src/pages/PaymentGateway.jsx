@@ -23,6 +23,7 @@ export default function PaymentGateway() {
   const [loadingOrder, setLoadingOrder] = useState(true);
   const [orderData, setOrderData] = useState(null);
   const [processing, setProcessing] = useState(false);
+  const [confirmingOrderId, setConfirmingOrderId] = useState(null);
   const [errorMessage, setErrorMessage] = useState(null);
   const [unavailableModal, setUnavailableModal] = useState(false);
 
@@ -77,12 +78,55 @@ export default function PaymentGateway() {
     initOrder();
   }, [getAuthHeaders, mode, productId, navigate, fetchCart]);
 
+  useEffect(() => {
+    if (!confirmingOrderId) return;
+    const controller = new AbortController();
+    let timer;
+
+    async function checkStatus() {
+      try {
+        const { data } = await axios.get(
+          `${API_BASE_URL}/checkout/status/${encodeURIComponent(confirmingOrderId)}`,
+          { headers: getAuthHeaders(), signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (data.status === "fulfilled") {
+          navigate(`/order-success?order_id=${data.order_id}`);
+          fetchCart();
+          setConfirmingOrderId(null);
+          return;
+        }
+        const messages = {
+          refund_pending: "Your order could not be completed. Your refund is pending.",
+          refunded: "Your order could not be completed. Razorpay processed your refund.",
+          needs_review: `Your payment needs review. Give support this checkout reference: ${confirmingOrderId}.`,
+        };
+        if (messages[data.status]) {
+          setErrorMessage(messages[data.status]);
+          if (data.status !== "refund_pending") {
+            setConfirmingOrderId(null);
+            return;
+          }
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      timer = setTimeout(checkStatus, 3000);
+    }
+
+    checkStatus();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [confirmingOrderId, fetchCart, getAuthHeaders, navigate]);
+
   const handleVerifyPayment = async (paymentId, signature) => {
     setProcessing(true);
     setErrorMessage(null);
     try {
-      const verifyRes = await axios.post(
-        `${API_BASE_URL}/checkout/verify`,
+      await axios.post(
+        `${API_BASE_URL}/checkout/confirm`,
         {
           razorpay_order_id: orderData.razorpay_order_id,
           razorpay_payment_id: paymentId,
@@ -90,25 +134,20 @@ export default function PaymentGateway() {
           mode: orderData?.mode || mode,
           product_id: orderData?.product_id || (productId ? parseInt(productId, 10) : null),
         },
-        { headers: getAuthHeaders() }
+        { headers: getAuthHeaders(), timeout: 10000 }
       );
 
-      if (verifyRes.data && verifyRes.data.success) {
-        if (orderData?.mode !== "buynow") {
-          await fetchCart();
-        }
-        navigate(`/order-success?order_id=${verifyRes.data.order_id}`);
-      }
-    } catch (err) {
-      setErrorMessage(
-        err.response?.data?.detail ||
-          "Payment verification failed. Your items remain unchanged."
-      );
-      setProcessing(false);
+    } catch {
+      // The signed provider webhook can still confirm a payment if this request fails.
     }
+    setConfirmingOrderId(orderData.razorpay_order_id);
   };
 
   const openRazorpay = () => {
+    if (orderData.reservation_expires_at && Date.parse(orderData.reservation_expires_at) <= Date.now()) {
+      setErrorMessage("Your reservation expired. Reload checkout to try again.");
+      return;
+    }
     if (!window.Razorpay) {
       setErrorMessage(
         "Razorpay SDK is not loaded. Please verify your internet connection or script loading."
@@ -297,7 +336,7 @@ export default function PaymentGateway() {
                 {processing ? (
                   <>
                     <Loader2 size={20} className="animate-spin" />
-                    <span>Verifying Cryptographic Signature...</span>
+                    <span>Payment confirming…</span>
                   </>
                 ) : (
                   <>

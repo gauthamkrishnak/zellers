@@ -7,12 +7,12 @@ import asyncio
 from datetime import datetime, timezone, timedelta
 import razorpay
 from PIL import Image, UnidentifiedImageError
-from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, status, Body, Query
+from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, status, Body, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text, or_, and_, func, case
 from sqlalchemy.orm import joinedload
 from database import engine, SessionLocal
-from models import PendingPayment, Product, User, Wishlist, Cart, Order, OrderItem, Payment, ProductBoost, SellerReview, Conversation, Message, Notification, ConversationStatus, ConversationType, NotificationType
+from models import ListingReservation, PaymentEvent, PendingPayment, Product, User, Wishlist, Cart, Order, OrderItem, Payment, ProductBoost, SellerReview, Conversation, Message, Notification, ConversationStatus, ConversationType, NotificationType
 from schemas import (
     UserRegister, UserLogin, PaymentVerifyRequest, PaymentFailureRequest,
     ProductCreate, ProductUpdate, ProductResponse, PaymentResponse,
@@ -28,6 +28,8 @@ from jose import jwt, JWTError
 from auth import SECRET_KEY, ALGORITHM
 from chat import router as chat_router
 from tasks import periodic_expire_task
+from payment_events import enqueue_capture, receive_webhook
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
@@ -77,7 +79,7 @@ def readiness():
     try:
         with engine.connect() as connection:
             migrated = connection.execute(text(
-                "SELECT 1 FROM zellers_schema_migrations WHERE version = 1"
+                "SELECT 1 FROM zellers_schema_migrations WHERE version = 3"
             )).scalar()
     except Exception as error:
         raise HTTPException(status_code=503, detail="Database is unavailable.") from error
@@ -1033,7 +1035,7 @@ def require_test_payments():
         raise HTTPException(status_code=503, detail="Payments are unavailable.")
 
 
-def save_pending_payment(db, provider_id, user_id, kind, amount, items):
+def save_pending_payment(db, provider_id, user_id, kind, amount, items, *, commit=True):
     db.add(PendingPayment(
         provider_order_id=provider_id,
         user_id=user_id,
@@ -1041,7 +1043,8 @@ def save_pending_payment(db, provider_id, user_id, kind, amount, items):
         amount=amount,
         items=items,
     ))
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def lock_pending_payment(db, data, user_id, kinds):
@@ -1060,6 +1063,11 @@ def lock_pending_payment(db, data, user_id, kinds):
 
 def verify_provider_payment(data, pending):
     client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+    verify_browser_signature(client, data, pending)
+    fetch_captured_payment(client, pending, data.razorpay_payment_id)
+
+
+def verify_browser_signature(client, data, pending):
     try:
         client.utility.verify_payment_signature({
             "razorpay_order_id": pending.provider_order_id,
@@ -1068,7 +1076,53 @@ def verify_provider_payment(data, pending):
         })
     except razorpay.errors.SignatureVerificationError as error:
         raise HTTPException(status_code=400, detail="Payment signature verification failed.") from error
-    fetch_captured_payment(client, pending, data.razorpay_payment_id)
+
+
+@app.post("/webhooks/razorpay")
+async def razorpay_webhook(request: Request):
+    require_test_payments()
+    body = await request.body()
+
+    def persist_event():
+        with SessionLocal() as db:
+            receive_webhook(db, body, request.headers.get("X-Razorpay-Signature"), request.headers.get("X-Razorpay-Event-Id"))
+
+    await run_in_threadpool(persist_event)
+    return {"received": True}
+
+
+@app.post("/checkout/confirm", status_code=202)
+def confirm_checkout(data: PaymentVerifyRequest, current_user: User = Depends(get_current_user)):
+    require_test_payments()
+    with SessionLocal() as db:
+        pending = lock_pending_payment(db, data, current_user.id, {"checkout", "buynow"})
+        client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+        verify_browser_signature(client, data, pending)
+        enqueue_capture(db, pending.provider_order_id, data.razorpay_payment_id)
+        db.commit()
+    return {"status": "confirming"}
+
+
+@app.get("/checkout/status/{provider_order_id}")
+def checkout_status(provider_order_id: str, current_user: User = Depends(get_current_user)):
+    with SessionLocal() as db:
+        pending = db.get(PendingPayment, provider_order_id)
+        if not pending or pending.user_id != current_user.id or pending.kind not in ("checkout", "buynow"):
+            raise HTTPException(status_code=404, detail="Checkout not found.")
+        if pending.completed_id:
+            return {"status": "fulfilled", "order_id": pending.completed_id}
+        events = db.query(PaymentEvent.status).filter_by(provider_order_id=provider_order_id).all()
+        states = {row.status for row in events}
+        for state in ("needs_review", "refund_pending", "refunded"):
+            if state in states:
+                return {"status": state}
+        return {"status": "confirming"}
+
+
+def ensure_payment_is_fulfillable(db, payment_id):
+    event = db.get(PaymentEvent, payment_id)
+    if event and event.status in ("refund_pending", "refunded", "needs_review"):
+        raise HTTPException(status_code=409, detail="This payment is under review or being refunded.")
 
 
 def fetch_captured_payment(client, pending, payment_id):
@@ -1088,127 +1142,128 @@ def fetch_captured_payment(client, pending, payment_id):
 
 
 
+CHECKOUT_HOLD = timedelta(minutes=15)
+
+
+def lock_checkout_listings(db, product_ids):
+    return (
+        db.query(Product).filter(Product.id.in_(product_ids))
+        .order_by(Product.id).with_for_update().all()
+    )
+
+
+def checkout_reservations(db, product_ids):
+    return db.query(ListingReservation).filter(ListingReservation.product_id.in_(product_ids)).all()
+
+
+def reserve_checkout(db, products, buyer_id, kind):
+    items = {str(product.id): product.price for product in products}
+    total = sum(items.values())
+    product_ids = [product.id for product in products]
+    # The caller holds the product row locks for this transaction.
+    reservations = checkout_reservations(db, product_ids)
+    now = datetime.now(timezone.utc)
+    active = [reservation for reservation in reservations if reservation.expires_at > now]
+    if active:
+        order_ids = {reservation.provider_order_id for reservation in active}
+        if len(active) == len(products) and len(order_ids) == 1:
+            pending = db.get(PendingPayment, active[0].provider_order_id)
+            if pending.user_id == buyer_id and pending.kind == kind and pending.items == items:
+                return pending.provider_order_id, pending.amount, min(row.expires_at for row in active)
+        raise HTTPException(status_code=409, detail="A listing is reserved by another checkout. Try again later.")
+
+    try:
+        client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+        provider_order = client.order.create({
+            "amount": total * 100,
+            "currency": "INR",
+            "receipt": f"order_{buyer_id}_{uuid.uuid4().hex[:8]}",
+            "payment_capture": 1,
+        })
+        provider_id = provider_order["id"]
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
+
+    expires_at = datetime.now(timezone.utc) + CHECKOUT_HOLD
+    save_pending_payment(db, provider_id, buyer_id, kind, total, items, commit=False)
+    db.flush()
+    by_product = {reservation.product_id: reservation for reservation in reservations}
+    for product_id in product_ids:
+        row = by_product.get(product_id)
+        if row is None:
+            row = ListingReservation(product_id=product_id)
+            db.add(row)
+        row.provider_order_id = provider_id
+        row.expires_at = expires_at
+    db.commit()
+    return provider_id, total, expires_at
+
+
 @app.post("/checkout/initiate")
 def initiate_checkout(
     mode: Optional[str] = Query(None),
     product_id: Optional[str] = Query(None),
     data: Optional[Dict[str, Any]] = Body(None),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_test_payments()
-    db = SessionLocal()
-    try:
-        mode = mode or (data.get("mode") if data else None)
-        product_id = product_id or (data.get("product_id") if data else None)
-
-        if mode == "buynow" and product_id:
-            product = db.query(Product).filter(Product.id == int(product_id)).first()
-            if not product:
-                raise HTTPException(status_code=404, detail={"message": "Product not found.", "invalid_products": [int(product_id)]})
-            if product.is_sold or product.status == "sold":
-                raise HTTPException(status_code=400, detail={"message": "Some products in your cart are no longer available.", "invalid_products": [int(product_id)]})
-            if product.user_id == current_user.id:
-                raise HTTPException(status_code=400, detail={"message": "You cannot purchase your own product.", "invalid_products": [int(product_id)]})
-
-            products = [product]
-            total_amount = int(product.price)
-            amount_paise = total_amount * 100
-
+    data = data or {}
+    mode = mode or data.get("mode")
+    with SessionLocal() as db:
+        if mode == "buynow":
             try:
-                client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-                rzp_order = client.order.create({
-                    "amount": amount_paise,
-                    "currency": "INR",
-                    "receipt": f"bn_{current_user.id}_{uuid.uuid4().hex[:8]}",
-                    "payment_capture": 1
-                })
-                razorpay_order_id = rzp_order["id"]
-                ret_amount = rzp_order["amount"]
-                ret_currency = rzp_order.get("currency", "INR")
-            except Exception as error:
-                raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
+                product_ids = [int(product_id or data.get("product_id"))]
+            except (TypeError, ValueError) as error:
+                raise HTTPException(status_code=400, detail="A valid product ID is required.") from error
+        else:
+            cart = db.query(Cart).filter(Cart.user_id == current_user.id).all()
+            product_ids = [entry.product_id for entry in cart]
+            if not product_ids:
+                raise HTTPException(status_code=400, detail="Your cart is empty.")
 
-            save_pending_payment(db, razorpay_order_id, current_user.id, "buynow", total_amount,
-                                 {str(product.id): product.price})
-            seller = db.query(User).filter(User.id == product.user_id).first() if product.user_id else None
-            seller_display_name = (seller.username or seller.email.split("@")[0]) if seller else (product.seller_name or "Seller")
+        products = lock_checkout_listings(db, product_ids)
+        by_id = {item.id: item for item in products}
+        if mode == "buynow" and not products:
+            raise HTTPException(status_code=404, detail="Product not found.")
+        invalid = [
+            item_id for item_id in product_ids
+            if item_id not in by_id or by_id[item_id].is_sold or by_id[item_id].status == "sold"
+            or by_id[item_id].user_id == current_user.id
+        ]
+        if invalid:
+            raise HTTPException(status_code=400, detail={
+                "message": "Some products are unavailable or belong to you.",
+                "invalid_products": invalid,
+            })
 
-            return {
-                "razorpay_order_id": razorpay_order_id,
-                "razorpay_key_id": RAZORPAY_KEY_ID,
-                "amount": ret_amount,
-                "currency": ret_currency,
-                "amount_inr": total_amount,
-                "key": RAZORPAY_KEY_ID,
-                "id": razorpay_order_id,
-                "mode": "buynow",
+        kind = "buynow" if mode == "buynow" else "checkout"
+        provider_id, total, expires_at = reserve_checkout(db, products, current_user.id, kind)
+        response = {
+            "razorpay_order_id": provider_id,
+            "razorpay_key_id": RAZORPAY_KEY_ID,
+            "amount": total * 100,
+            "currency": "INR",
+            "amount_inr": total,
+            "key": RAZORPAY_KEY_ID,
+            "id": provider_id,
+            "reservation_expires_at": expires_at.isoformat(),
+        }
+        if kind == "buynow":
+            product = products[0]
+            seller = product.seller
+            seller_name = (seller.username or seller.email.split("@")[0]) if seller else "Seller"
+            response.update({
+                "mode": kind,
                 "product_id": product.id,
                 "items": [{
                     "id": product.id,
                     "title": product.title,
-                    "price": product.price,
-                    "seller_name": seller_display_name,
-                    "quantity": 1
-                }]
-            }
-
-        cart_entries = db.query(Cart).filter(Cart.user_id == current_user.id).all()
-        if not cart_entries:
-            raise HTTPException(status_code=400, detail="Your cart is empty.")
-
-        product_ids = [entry.product_id for entry in cart_entries]
-        products = db.query(Product).filter(Product.id.in_(product_ids)).all()
-        if not products:
-            raise HTTPException(status_code=400, detail="No valid products found in cart.")
-
-        product_map = {p.id: p for p in products}
-        invalid_products = []
-        for pid in product_ids:
-            p = product_map.get(pid)
-            if not p or getattr(p, "is_sold", False) or getattr(p, "status", "") == "sold":
-                invalid_products.append(pid)
-
-        if invalid_products:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "message": "Some products in your cart are no longer available.",
-                    "invalid_products": invalid_products
-                }
-            )
-
-        # Backend calculates total amount using prices stored in PostgreSQL
-        total_amount = sum(int(p.price) for p in products)
-        amount_paise = total_amount * 100
-
-        try:
-            client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-            rzp_order = client.order.create({
-                "amount": amount_paise,
-                "currency": "INR",
-                "receipt": f"order_{current_user.id}_{uuid.uuid4().hex[:8]}",
-                "payment_capture": 1
+                    "price": total,
+                    "seller_name": seller_name,
+                    "quantity": 1,
+                }],
             })
-            razorpay_order_id = rzp_order["id"]
-            ret_amount = rzp_order["amount"]
-            ret_currency = rzp_order.get("currency", "INR")
-        except Exception as error:
-            raise HTTPException(status_code=502, detail="Payment provider is unavailable.") from error
-
-        save_pending_payment(db, razorpay_order_id, current_user.id, "checkout", total_amount,
-                             {str(product.id): product.price for product in products})
-
-        return {
-            "razorpay_order_id": razorpay_order_id,
-            "razorpay_key_id": RAZORPAY_KEY_ID,
-            "amount": ret_amount,
-            "currency": ret_currency,
-            "amount_inr": total_amount,
-            "key": RAZORPAY_KEY_ID,
-            "id": razorpay_order_id,
-        }
-    finally:
-        db.close()
+        return response
 
 
 @app.post("/products/{product_id}/boost/initiate", response_model=BoostInitiateResponse)
@@ -1296,6 +1351,7 @@ def verify_boost(
 
 
 def finalize_boost(db, pending, product_id):
+    ensure_payment_is_fulfillable(db, pending.provider_payment_id)
     if str(product_id) not in pending.items:
         raise HTTPException(status_code=404, detail="Payment order not found.")
     product = db.query(Product).filter_by(id=product_id).with_for_update().first()
@@ -1398,16 +1454,19 @@ def finalize_checkout(db, pending, signature=None):
             "total_amount": pending.amount,
             "status": "SUCCESS",
         }
+    ensure_payment_is_fulfillable(db, pending.provider_payment_id)
     product_ids = [int(product_id) for product_id in pending.items]
-    products = (
-        db.query(Product).filter(Product.id.in_(product_ids))
-        .order_by(Product.id).with_for_update().all()
-    )
+    products = lock_checkout_listings(db, product_ids)
     if len(products) != len(product_ids) or any(
         product.is_sold or product.status == "sold" or product.user_id == pending.user_id
         for product in products
     ):
         raise HTTPException(status_code=409, detail="A listing is no longer available.")
+    reservations = checkout_reservations(db, product_ids)
+    if any(row.provider_order_id != pending.provider_order_id for row in reservations):
+        raise HTTPException(status_code=409, detail="A listing was reserved by a newer checkout. Contact support if you were charged.")
+    for reservation in reservations:
+        db.delete(reservation)
     total_amount = pending.amount
 
     payment_rec = Payment(
