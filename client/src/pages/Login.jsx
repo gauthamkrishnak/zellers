@@ -6,6 +6,18 @@ import axios from "axios";
 import { useAuth } from "../context/AuthContext";
 import { API_BASE_URL } from "../config";
 
+function authenticationErrorMessage(detail) {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((issue) => issue?.msg)
+      .filter((message) => typeof message === "string" && message.trim())
+      .map((message) => message.replace(/^Value error, /, ""));
+    if (messages.length > 0) return [...new Set(messages)].join(" ");
+  }
+  return "Authentication failed. Please try again.";
+}
+
 function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [form, setForm] = useState({ email: "", password: "", username: "" });
@@ -23,29 +35,34 @@ function Login() {
     e.preventDefault();
 
     setError("");
+    const email = form.email.trim();
+    if (isRegistering && (
+      Array.from(form.password).length < 8 ||
+      new TextEncoder().encode(form.password).length > 72
+    )) {
+      setError("Password must be at least 8 characters and at most 72 UTF-8 bytes.");
+      return;
+    }
     setLoading(true);
 
     try {
       if (isRegistering) {
         await axios.post(`${API_BASE_URL}/register`, {
-          email: form.email,
+          email,
           password: form.password,
-          username: form.username.trim() || form.email.split("@")[0],
+          username: form.username.trim() || email.split("@")[0],
         });
       }
 
       const response = await axios.post(`${API_BASE_URL}/login`, {
-        email: form.email,
+        email,
         password: form.password,
       });
 
       login(response.data.access_token, response.data.user);
       navigate("/");
     } catch (error) {
-      setError(
-        error.response?.data?.detail ||
-          "Authentication failed. Please try again.",
-      );
+      setError(authenticationErrorMessage(error.response?.data?.detail));
     } finally {
       setLoading(false);
     }
@@ -275,7 +292,7 @@ function Login() {
                   name="password"
                   required
                   type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
+                  autoComplete={isRegistering ? "new-password" : "current-password"}
                   value={form.password}
                   onChange={handleChange}
                   placeholder="Enter your password"

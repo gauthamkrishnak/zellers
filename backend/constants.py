@@ -119,3 +119,6 @@ BOOST_PRICE = 199
 BOOST_DURATION_DAYS = 30
 BOOST_PLAN_BASIC = "basic"
 
+DEMO_LISTING_PREFIX = "[Demo] "
+DEMO_LISTING_NOTICE = "Demo listing for the Zellers preview. This item is not for sale."
+

@@ -40,6 +40,20 @@ def migrate():
             PaymentEvent.__table__.create(bind=connection, checkfirst=True)
             connection.execute(text("INSERT INTO zellers_schema_migrations (version) VALUES (3)"))
 
+        if not connection.execute(text(
+            "SELECT 1 FROM zellers_schema_migrations WHERE version = 4"
+        )).scalar():
+            connection.execute(text("""
+                ALTER TABLE pending_payments
+                    ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    ADD COLUMN IF NOT EXISTS reconcile_after TIMESTAMPTZ NOT NULL DEFAULT now()
+            """))
+            connection.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_pending_payments_reconcile_after
+                ON pending_payments (reconcile_after)
+            """))
+            connection.execute(text("INSERT INTO zellers_schema_migrations (version) VALUES (4)"))
+
 
 if __name__ == "__main__":
     migrate()

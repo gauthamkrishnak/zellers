@@ -19,11 +19,60 @@ from database import SessionLocal
 import main
 from reconcile_payment import reconcile
 from models import Cart, ListingReservation, OrderItem, Payment, PaymentEvent, PendingPayment, Product, User
-from payment_events import process_next, receive_webhook
+from payment_events import enqueue_capture, process_next, receive_webhook, reconcile_next
 from schemas import PaymentVerifyRequest
 
 
 class CheckoutTests(unittest.TestCase):
+    def test_reconciliation_recovers_capture_after_browser_confirmation(self):
+        suffix = uuid4().hex
+        order_id, payment_id = f"order_{suffix}", f"pay_{suffix}"
+        with SessionLocal() as db:
+            buyer = User(email=f"poll-{suffix}@example.com", hashed_password="unused")
+            listing = Product(title="Reconciliation listing", price=100)
+            db.add_all([buyer, listing])
+            db.flush()
+            main.save_pending_payment(db, order_id, buyer.id, "buynow", 100, {str(listing.id): 100})
+            db.get(PendingPayment, order_id).reconcile_after = datetime(2000, 1, 1, tzinfo=timezone.utc)
+            enqueue_capture(db, order_id, payment_id)
+            db.commit()
+
+        client = patch("main.razorpay.Client").start()
+        self.addCleanup(patch.stopall)
+        provider = client.return_value
+        payment = {"id": payment_id, "order_id": order_id, "amount": 10000, "currency": "INR"}
+        provider.payment.fetch.return_value = {**payment, "status": "authorized"}
+        self.assertTrue(process_next(provider))
+        with SessionLocal() as db:
+            self.assertEqual(db.get(PaymentEvent, payment_id).status, "awaiting_capture")
+
+        captured = {**payment, "status": "captured"}
+        provider.payment.fetch.return_value = captured
+        provider.order.payments.return_value = {"items": [captured]}
+        reconcile_next(provider)
+        provider.order.payments.assert_called_once_with(order_id)
+        self.assertTrue(process_next(provider))
+        with SessionLocal() as db:
+            self.assertEqual(db.get(PaymentEvent, payment_id).status, "fulfilled")
+            self.assertIsNotNone(db.get(PendingPayment, order_id).completed_id)
+
+    def test_demo_listing_is_rejected_before_creating_provider_order(self):
+        with SessionLocal() as db:
+            buyer = User(email=f"demo-block-{uuid4().hex}@example.com", hashed_password="unused")
+            listing = Product(title="[Demo] Unavailable", price=100)
+            db.add_all([buyer, listing])
+            db.commit()
+            user, listing_id = SimpleNamespace(id=buyer.id), listing.id
+        with (
+            patch.object(main, "RAZORPAY_KEY_ID", "rzp_test_ci"),
+            patch.object(main, "RAZORPAY_KEY_SECRET", "test-secret"),
+            patch.object(main.razorpay, "Client") as client,
+        ):
+            with self.assertRaises(HTTPException) as failure:
+                main.initiate_checkout("buynow", str(listing_id), None, user)
+            self.assertEqual(failure.exception.status_code, 400)
+            client.assert_not_called()
+
     def test_signed_webhook_completes_checkout_without_browser_and_deduplicates(self):
         self.run_capture_event(sold=False)
 

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import enum
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, UniqueConstraint, DateTime, Float, Enum, Index, JSON
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, UniqueConstraint, DateTime, Float, Enum, Index, JSON, func
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -148,6 +148,9 @@ class PendingPayment(Base):
     amount = Column(Integer, nullable=False)
     items = Column(JSON, nullable=False)
     completed_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    reconcile_after = Column(DateTime(timezone=True), nullable=False,
+                             server_default=func.now(), index=True)
 
 
 class ListingReservation(Base):

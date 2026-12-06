@@ -15,12 +15,23 @@ from models import PaymentEvent, PendingPayment
 
 logger = logging.getLogger(__name__)
 ACTIVE_STATES = ("queued", "refund_pending")
+RECONCILIATION_WINDOW = timedelta(days=7)
 
 
-def enqueue_capture(db, order_id, payment_id, event_id=None):
-    db.execute(insert(PaymentEvent).values(
+def enqueue_capture(db, order_id, payment_id, event_id=None, *, captured=False):
+    event = insert(PaymentEvent).values(
         payment_id=payment_id, provider_order_id=order_id, event_id=event_id,
-    ).on_conflict_do_nothing())
+    )
+    if captured:
+        event = event.on_conflict_do_update(
+            index_elements=[PaymentEvent.payment_id],
+            set_={"status": "queued", "attempts": 0, "next_attempt": datetime.now(timezone.utc)},
+            where=(PaymentEvent.provider_order_id == order_id)
+            & (PaymentEvent.status == "awaiting_capture"),
+        )
+    else:
+        event = event.on_conflict_do_nothing()
+    db.execute(event)
 
 
 def receive_webhook(db, body, signature, event_id):
@@ -40,7 +51,8 @@ def receive_webhook(db, body, signature, event_id):
             raise ValueError
     except (KeyError, ValueError, TypeError) as error:
         raise HTTPException(status_code=400, detail="Invalid webhook event.") from error
-    enqueue_capture(db, order_id, payment_id, event_id)
+    # Record the event by payment ID even if the browser queued it first.
+    enqueue_capture(db, order_id, payment_id, event_id, captured=True)
     db.commit()
 
 
@@ -58,10 +70,10 @@ def process_capture(db, event, client):
     try:
         fetch_captured_payment(client, pending, event.payment_id)
     except HTTPException as error:
+        if error.status_code == 425:
+            event.status = "awaiting_capture"
+            return
         if error.status_code != 409:
-            raise
-        # A browser confirmation can arrive while a payment is still authorized.
-        if event.attempts < 5:
             raise
         event.status = "needs_review"
         return
@@ -130,6 +142,37 @@ def process_next(client):
     return True
 
 
+def reconcile_next(client):
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        has_event_to_process = select(PaymentEvent.payment_id).where(
+            PaymentEvent.provider_order_id == PendingPayment.provider_order_id,
+            PaymentEvent.status != "awaiting_capture",
+        ).exists()
+        pending = db.scalar(select(PendingPayment).where(
+            PendingPayment.completed_id.is_(None),
+            PendingPayment.created_at >= now - RECONCILIATION_WINDOW,
+            PendingPayment.reconcile_after <= now,
+            ~has_event_to_process,
+        ).order_by(PendingPayment.reconcile_after, PendingPayment.provider_order_id)
+            .limit(1).with_for_update(skip_locked=True))
+        if not pending:
+            return
+        order_id = pending.provider_order_id
+        age = now - pending.created_at
+        interval = timedelta(minutes=2) if age < timedelta(hours=1) else timedelta(hours=1)
+        pending.reconcile_after = now + interval
+        db.commit()
+
+    # Release the order lock before calling Razorpay or touching event rows.
+    payments = client.order.payments(order_id)["items"]
+    with SessionLocal() as db:
+        for payment in payments:
+            if payment.get("status") == "captured" and not payment.get("amount_refunded"):
+                enqueue_capture(db, order_id, payment["id"], captured=True)
+        db.commit()
+
+
 def run_worker():
     import main
 
@@ -139,10 +182,13 @@ def run_worker():
     )
     while True:
         try:
-            if process_next(client):
-                continue
+            process_next(client)
         except Exception:
             logger.exception("Payment worker failed to claim an event")
+        try:
+            reconcile_next(client)
+        except Exception:
+            logger.exception("Payment worker could not reconcile an order")
         time.sleep(5)
 
 

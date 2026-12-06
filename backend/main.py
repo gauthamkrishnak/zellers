@@ -24,7 +24,7 @@ from schemas import (
     SellerReviewsAggregateResponse
 )
 from review_helpers import update_seller_rating_on_create, update_seller_rating_on_update, update_seller_rating_on_delete
-from constants import CATEGORIES, CATEGORY_BRAND_MAPPING, BOOST_PRICE, BOOST_DURATION_DAYS, BOOST_PLAN_BASIC
+from constants import CATEGORIES, CATEGORY_BRAND_MAPPING, BOOST_PRICE, BOOST_DURATION_DAYS, BOOST_PLAN_BASIC, DEMO_LISTING_PREFIX
 
 from auth import hash_password, verify_password, create_access_token
 from jwt import InvalidTokenError
@@ -100,7 +100,7 @@ def readiness():
     try:
         with engine.connect() as connection:
             migrated = connection.execute(text(
-                "SELECT 1 FROM zellers_schema_migrations WHERE version = 3"
+                "SELECT 1 FROM zellers_schema_migrations WHERE version = 4"
             )).scalar()
     except Exception as error:
         raise HTTPException(status_code=503, detail="Database is unavailable.") from error
@@ -721,12 +721,11 @@ def delete_product(product_id: int, current_user: User = Depends(get_current_use
         db.query(Wishlist).filter(Wishlist.product_id == product_id).delete()
         db.query(Cart).filter(Cart.product_id == product_id).delete()
         db.query(ProductBoost).filter(ProductBoost.product_id == product_id).delete()
-        try:
-            conn = db.connection()
+        conn = db.connection()
+        if conn.scalar(text("SELECT to_regclass('wishlist_items')")) is not None:
             conn.execute(text("DELETE FROM wishlist_items WHERE product_id = :pid"), {"pid": product_id})
+        if conn.scalar(text("SELECT to_regclass('cart_items')")) is not None:
             conn.execute(text("DELETE FROM cart_items WHERE product_id = :pid"), {"pid": product_id})
-        except Exception:
-            pass
 
         db.query(OrderItem).filter(OrderItem.product_id == product_id).update({"product_id": None})
 
@@ -1155,10 +1154,11 @@ def fetch_captured_payment(client, pending, payment_id):
         payment.get("order_id") != pending.provider_order_id
         or payment.get("amount") != pending.amount * 100
         or payment.get("currency") != "INR"
-        or payment.get("status") != "captured"
         or payment.get("amount_refunded", 0) != 0
     ):
         raise HTTPException(status_code=409, detail="Payment does not match the pending order.")
+    if payment.get("status") != "captured":
+        raise HTTPException(status_code=425, detail="Payment capture is still unconfirmed.")
     pending.provider_payment_id = payment_id
 
 
@@ -1246,6 +1246,8 @@ def initiate_checkout(
         by_id = {item.id: item for item in products}
         if mode == "buynow" and not products:
             raise HTTPException(status_code=404, detail="Product not found.")
+        if any((item.title or "").startswith(DEMO_LISTING_PREFIX) for item in products):
+            raise HTTPException(status_code=400, detail="Demo listings are not for sale.")
         invalid = [
             item_id for item_id in product_ids
             if item_id not in by_id or by_id[item_id].is_sold or by_id[item_id].status == "sold"
@@ -1300,6 +1302,8 @@ def initiate_boost(
             raise HTTPException(status_code=404, detail="Product not found.")
         if product.user_id != current_user.id:
             raise HTTPException(status_code=403, detail="You can only boost your own listings.")
+        if (product.title or "").startswith(DEMO_LISTING_PREFIX):
+            raise HTTPException(status_code=400, detail="Demo listings cannot be boosted.")
         if product.is_sold or product.status == "sold":
             raise HTTPException(status_code=400, detail="Sold listings cannot be boosted.")
 
@@ -1380,7 +1384,7 @@ def finalize_boost(db, pending, product_id):
         raise HTTPException(status_code=404, detail="Listing not found.")
     if pending.completed_id:
         return {"status": "SUCCESS", "product": serialize_product(product)}
-    if product.is_sold or product.status == "sold" or (
+    if product.is_sold or product.status == "sold" or (product.title or "").startswith(DEMO_LISTING_PREFIX) or (
         product.boost_status == "active" and product.boost_end_date
         and product.boost_end_date > datetime.now(timezone.utc)
     ):
@@ -1480,6 +1484,7 @@ def finalize_checkout(db, pending, signature=None):
     products = lock_checkout_listings(db, product_ids)
     if len(products) != len(product_ids) or any(
         product.is_sold or product.status == "sold" or product.user_id == pending.user_id
+        or (product.title or "").startswith(DEMO_LISTING_PREFIX)
         for product in products
     ):
         raise HTTPException(status_code=409, detail="A listing is no longer available.")
